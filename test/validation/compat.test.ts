@@ -16,7 +16,11 @@ import {
   readSiteDatabaseFile,
   writeSiteDatabaseFile,
 } from "@/backend/server/site-files";
-import { normalizeIsoDateTime } from "@/lib/datetime";
+import {
+  isCanonicalSecondIso,
+  isMinutePrecisionIsoDateTime,
+  normalizeIsoDateTime,
+} from "@/lib/datetime";
 import {
   BuyerPoLineSchema,
   CreateReceivingOrderInputSchema,
@@ -102,6 +106,13 @@ describe("timestamp compatibility and UTF-16 length bounds", () => {
     expect(DateTimeSchema.parse(WITH_SECONDS)).to.equal(WITH_SECONDS);
     expect(DateTimeSchema.parse("2026-01-02T03:04:00Z")).to.equal("2026-01-02T03:04:00Z");
     expect(iso(MINUTE_ONLY)).to.equal(CANONICAL);
+    expect(isMinutePrecisionIsoDateTime(MINUTE_ONLY)).to.equal(true);
+    expect(isMinutePrecisionIsoDateTime("2026-01-02T03:04+05:00")).to.equal(false);
+    expect(normalizeIsoDateTime("2026-01-02T03:04+05:00")).to.equal("2026-01-02T03:04+05:00");
+    expect(iso("2026-01-02T03:04+05:00")).to.equal("2026-01-02T03:04+05:00");
+    expect(isCanonicalSecondIso(CANONICAL)).to.equal(true);
+    expect(isCanonicalSecondIso(WITH_SECONDS)).to.equal(true);
+    expect(isCanonicalSecondIso(MINUTE_ONLY)).to.equal(false);
   });
 
   it("rejects malformed timestamps with a validation error", () => {
