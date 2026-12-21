@@ -7,6 +7,7 @@ import { useState, useTransition } from "react";
 import { z } from "zod";
 import { NonEmptyStringSchema } from "@/lib/inventory-schema";
 import { LIMITS } from "@/lib/validation/limits";
+import { utf16Bound } from "@/lib/validation/utf16";
 import { createReceivingOrder } from "@/backend/server/serverAction";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -26,10 +27,10 @@ export type ExpectedPoPreset = {
 
 const ReceivingFormSchema = z.object({
   poNumber: NonEmptyStringSchema,
-  jobIdNumber: z
-    .string()
-    .trim()
-    .max(LIMITS.code, { error: `Must be ${LIMITS.code} characters or fewer.` }),
+  jobIdNumber: utf16Bound(z.string().trim(), {
+    max: LIMITS.code,
+    maxError: `Must be ${LIMITS.code} characters or fewer.`,
+  }),
   poGeneratedAtLocal: z.string().min(1),
   vendor: NonEmptyStringSchema,
   orderNumber: NonEmptyStringSchema,

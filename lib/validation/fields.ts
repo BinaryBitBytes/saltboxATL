@@ -8,80 +8,74 @@ import {
   isUpc,
   isUsername,
 } from "@/lib/validation/sanitize";
+import { utf16Bound } from "@/lib/validation/utf16";
 
 const noControl = (value: string) => !hasControlChars(value);
 const noMarkup = (value: string) => !hasHtmlMarkup(value);
 
-export const SafeTextSchema = z
-  .string()
-  .trim()
-  .min(1, { error: "Required." })
-  .max(LIMITS.text, { error: `Must be ${LIMITS.text} characters or fewer.` })
+export const SafeTextSchema = utf16Bound(z.string().trim(), {
+  min: 1,
+  max: LIMITS.text,
+  minError: "Required.",
+  maxError: `Must be ${LIMITS.text} characters or fewer.`,
+})
   .refine(noControl, { error: "Control characters are not allowed." })
   .refine(noMarkup, { error: "HTML markup is not allowed." });
 
 export const OptionalSafeTextSchema = z.preprocess(
   (value) => (value == null ? undefined : value),
-  z
-    .string()
-    .trim()
-    .max(LIMITS.text, { error: `Must be ${LIMITS.text} characters or fewer.` })
+  utf16Bound(z.string().trim(), {
+    max: LIMITS.text,
+    maxError: `Must be ${LIMITS.text} characters or fewer.`,
+  })
     .refine(noControl, { error: "Control characters are not allowed." })
     .refine(noMarkup, { error: "HTML markup is not allowed." })
     .default(""),
 );
 
-export const OptionalNotesSchema = z
-  .string()
-  .trim()
-  .max(LIMITS.notes, { error: `Notes must be ${LIMITS.notes} characters or fewer.` })
+export const OptionalNotesSchema = utf16Bound(z.string().trim(), {
+  max: LIMITS.notes,
+  maxError: `Notes must be ${LIMITS.notes} characters or fewer.`,
+})
   .refine(noControl, { error: "Control characters are not allowed." })
   .refine(noMarkup, { error: "HTML markup is not allowed." })
   .optional();
 
-export const DescriptionSchema = z
-  .string()
-  .trim()
-  .min(1, { error: "Required." })
-  .max(LIMITS.description)
+export const DescriptionSchema = utf16Bound(z.string().trim(), {
+  min: 1,
+  max: LIMITS.description,
+  minError: "Required.",
+})
   .refine(noControl, { error: "Control characters are not allowed." })
   .refine(noMarkup, { error: "HTML markup is not allowed." });
 
-export const ReasonSchema = z
-  .string()
-  .trim()
-  .min(1, { error: "A reason is required." })
-  .max(LIMITS.reason)
+export const ReasonSchema = utf16Bound(z.string().trim(), {
+  min: 1,
+  max: LIMITS.reason,
+  minError: "A reason is required.",
+})
   .refine(noControl, { error: "Control characters are not allowed." })
   .refine(noMarkup, { error: "HTML markup is not allowed." });
 
-export const PersonNameSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(LIMITS.name)
+export const PersonNameSchema = utf16Bound(z.string().trim(), {
+  min: 1,
+  max: LIMITS.name,
+})
   .refine(noControl, { error: "Control characters are not allowed." })
   .refine(isPersonName, {
     error: "Names may only include letters, spaces, periods, apostrophes, and hyphens.",
   });
 
-export const EmailSchema = z
-  .string()
-  .trim()
-  .toLowerCase()
-  .max(LIMITS.email)
-  .pipe(z.email({ error: "Enter a valid email." }));
+export const EmailSchema = utf16Bound(z.string().trim().toLowerCase(), {
+  max: LIMITS.email,
+}).pipe(z.email({ error: "Enter a valid email." }));
 
-export const UsernameSchema = z
-  .string()
-  .trim()
-  .toLowerCase()
-  .min(LIMITS.usernameMin, {
-    error: `Username must be at least ${LIMITS.usernameMin} characters.`,
-  })
-  .max(LIMITS.usernameMax, {
-    error: `Username must be ${LIMITS.usernameMax} characters or fewer.`,
-  })
+export const UsernameSchema = utf16Bound(z.string().trim().toLowerCase(), {
+  min: LIMITS.usernameMin,
+  max: LIMITS.usernameMax,
+  minError: `Username must be at least ${LIMITS.usernameMin} characters.`,
+  maxError: `Username must be ${LIMITS.usernameMax} characters or fewer.`,
+})
   .refine(noControl, { error: "Control characters are not allowed." })
   .refine(noMarkup, { error: "HTML markup is not allowed." })
   .refine(isUsername, {
@@ -89,12 +83,11 @@ export const UsernameSchema = z
       "Username must start with a letter and may include letters, numbers, periods, underscores, and hyphens.",
   });
 
-export const LoginIdentifierSchema = z
-  .string()
-  .trim()
-  .toLowerCase()
-  .min(1, { error: "Username or email is required." })
-  .max(LIMITS.email)
+export const LoginIdentifierSchema = utf16Bound(z.string().trim().toLowerCase(), {
+  min: 1,
+  max: LIMITS.email,
+  minError: "Username or email is required.",
+})
   .refine(noControl, { error: "Control characters are not allowed." })
   .superRefine((value, ctx) => {
     if (value.includes("@")) {
@@ -111,53 +104,47 @@ export const LoginIdentifierSchema = z
     }
   });
 
-export const ConfirmPasswordSchema = z
-  .string()
-  .min(1, { error: "Confirm your password." })
-  .max(LIMITS.passwordMax);
+export const ConfirmPasswordSchema = utf16Bound(z.string(), {
+  min: 1,
+  max: LIMITS.passwordMax,
+  minError: "Confirm your password.",
+});
 
-export const PasswordSchema = z
-  .string()
-  .min(LIMITS.passwordMin, {
-    error: `Password must be at least ${LIMITS.passwordMin} characters.`,
-  })
-  .max(LIMITS.passwordMax, {
-    error: `Password must be ${LIMITS.passwordMax} characters or fewer.`,
-  })
+export const PasswordSchema = utf16Bound(z.string(), {
+  min: LIMITS.passwordMin,
+  max: LIMITS.passwordMax,
+  minError: `Password must be at least ${LIMITS.passwordMin} characters.`,
+  maxError: `Password must be ${LIMITS.passwordMax} characters or fewer.`,
+})
   .regex(/[A-Za-z]/, { error: "Password must include a letter." })
   .regex(/[0-9]/, { error: "Password must include a number." });
 
-export const LoginPasswordSchema = z
-  .string()
-  .min(1, { error: "Password is required." })
-  .max(LIMITS.passwordMax);
+export const LoginPasswordSchema = utf16Bound(z.string(), {
+  min: 1,
+  max: LIMITS.passwordMax,
+  minError: "Password is required.",
+});
 
-export const SkuSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(LIMITS.sku)
-  .refine(isSku, {
-    error: "SKU may only include letters, numbers, dots, underscores, slashes, and hyphens.",
-  });
+export const SkuSchema = utf16Bound(z.string().trim(), {
+  min: 1,
+  max: LIMITS.sku,
+}).refine(isSku, {
+  error: "SKU may only include letters, numbers, dots, underscores, slashes, and hyphens.",
+});
 
-export const UpcSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(LIMITS.upc)
-  .refine(isUpc, {
-    error: "UPC may only include letters, numbers, and hyphens.",
-  });
+export const UpcSchema = utf16Bound(z.string().trim(), {
+  min: 1,
+  max: LIMITS.upc,
+}).refine(isUpc, {
+  error: "UPC may only include letters, numbers, and hyphens.",
+});
 
-export const LocationCodeSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(LIMITS.code)
-  .refine(isSku, {
-    error: "Location codes may only include letters, numbers, dots, underscores, slashes, and hyphens.",
-  });
+export const LocationCodeSchema = utf16Bound(z.string().trim(), {
+  min: 1,
+  max: LIMITS.code,
+}).refine(isSku, {
+  error: "Location codes may only include letters, numbers, dots, underscores, slashes, and hyphens.",
+});
 
 export const QuantitySchema = z.coerce
   .number()
