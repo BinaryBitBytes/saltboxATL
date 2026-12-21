@@ -39,6 +39,7 @@ import {
   type User,
   type Zone,
 } from "@/lib/inventory-schema";
+import { normalizeIsoDateTime } from "@/lib/datetime";
 import {
   defaultCubeCapacity,
   defaultStorageClass,
@@ -86,7 +87,8 @@ export function parseStoredPallets(raw: unknown): Pallet[] {
 export function iso(value: Date | string | null | undefined): string | undefined {
   if (value == null) return undefined;
   if (value instanceof Date) return value.toISOString();
-  return value;
+  const normalized = normalizeIsoDateTime(value);
+  return typeof normalized === "string" ? normalized : value;
 }
 
 export function isoRequired(value: Date | string | null | undefined): string {

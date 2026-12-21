@@ -11,14 +11,25 @@ import { backfillUsernames } from "@/lib/auth/username";
 export const JSON_DATA_DIR = path.join(process.cwd(), "data");
 export const JSON_DATA_PATH = path.join(JSON_DATA_DIR, "inventory.json");
 
+export function jsonDataDir(): string {
+  const override = process.env.SALTBOX_JSON_DATA_DIR?.trim();
+  if (override) return override;
+  return JSON_DATA_DIR;
+}
+
+export function jsonDataPath(): string {
+  return path.join(jsonDataDir(), "inventory.json");
+}
+
 export async function persistToJson(system: InventorySystem): Promise<void> {
-  await mkdir(JSON_DATA_DIR, { recursive: true });
-  await writeFile(JSON_DATA_PATH, `${JSON.stringify(system, null, 2)}\n`, "utf8");
+  const directory = jsonDataDir();
+  await mkdir(directory, { recursive: true });
+  await writeFile(jsonDataPath(), `${JSON.stringify(system, null, 2)}\n`, "utf8");
 }
 
 export async function readJsonFile(): Promise<InventorySystem | null> {
   try {
-    const raw = await readFile(JSON_DATA_PATH, "utf8");
+    const raw = await readFile(jsonDataPath(), "utf8");
     const json = JSON.parse(raw) as { users?: unknown };
     if (Array.isArray(json.users)) {
       backfillUsernames(json.users as Array<Record<string, unknown>>);

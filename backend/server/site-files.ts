@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { JSON_DATA_DIR, persistToJson, readJsonFile } from "@/backend/server/json-store";
+import { jsonDataDir, persistToJson, readJsonFile } from "@/backend/server/json-store";
 import {
   createSeedSystem,
   ensureDemoUsers,
@@ -50,7 +50,7 @@ export function enqueueJsonWrite<T>(run: () => Promise<T>): Promise<T> {
 export function siteDatabaseDirectory(): string {
   const override = process.env.SALTBOX_SITE_DATABASE_DIR?.trim();
   if (override) return override;
-  return path.join(JSON_DATA_DIR, "site-databases");
+  return path.join(jsonDataDir(), "site-databases");
 }
 
 function manifestPath(): string {

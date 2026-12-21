@@ -28,6 +28,8 @@ const unsafeDomText = {
   error: "Control characters and HTML markup are not allowed.",
 } as const;
 import { LIMITS } from "@/lib/validation/limits";
+import { utf16Bound } from "@/lib/validation/utf16";
+import { normalizeIsoDateTime } from "@/lib/datetime";
 import {
   refineConfirmPassword,
   refinePasswordNotIdentity,
@@ -59,7 +61,7 @@ import {
 export const UuidSchema = z.uuid();
 export const NonEmptyStringSchema = SafeTextSchema;
 export const PositiveIntegerSchema = NonNegativeCountSchema;
-export const DateTimeSchema = z.iso.datetime();
+export const DateTimeSchema = z.preprocess(normalizeIsoDateTime, z.iso.datetime());
 
 /** Division_1 Hyperscale and Division_2 Security keep separate inventory. */
 export const DivisionSchema = z.enum(["hyperscale", "security"]);
@@ -108,11 +110,11 @@ export const LicensePlateNumberSchema = z
 
 export const LicensePlateLedgerSchema = z.object({
   nextOrdinal: z.number().int().min(0).max(100_000_000).default(0),
-  activeUsers: z.array(z.string().trim().min(1).max(200)).max(500).default([]),
+  activeUsers: z.array(utf16Bound(z.string().trim(), { min: 1, max: 200 })).max(500).default([]),
   reservations: z
     .array(
       z.object({
-        userId: z.string().trim().min(1).max(200),
+        userId: utf16Bound(z.string().trim(), { min: 1, max: 200 }),
         plates: z.array(z.number().int().min(0).max(99_999_999)).max(1000),
       }),
     )
@@ -132,7 +134,7 @@ export const CaseItemSchema = z.object({
   manufacturer: OptionalSafeTextSchema,
   color: z.preprocess(
     (value) => (value === "" || value === undefined ? null : value),
-    z.string().trim().max(LIMITS.code).nullable(),
+    utf16Bound(z.string().trim(), { max: LIMITS.code }).nullable(),
   ),
   fiber: FiberItemSchema.nullable().default(null),
   putawayRoomId: UuidSchema.nullable().default(null),
@@ -161,19 +163,13 @@ export const CaseItemInputSchema = CaseItemSchema.omit({
   upc: z.string().trim().optional().default(""),
   generateSku: z.boolean().optional().default(false),
   generateUpc: z.boolean().optional().default(false),
-  batch: z
-    .string()
-    .trim()
-    .max(LIMITS.code)
+  batch: utf16Bound(z.string().trim(), { max: LIMITS.code })
     .refine(allowsDomText, unsafeDomText)
     .nullable()
     .optional()
     .transform((value) => (value === "" || value === undefined ? null : value)),
   manufacturer: OptionalSafeTextSchema,
-  color: z
-    .string()
-    .trim()
-    .max(LIMITS.code)
+  color: utf16Bound(z.string().trim(), { max: LIMITS.code })
     .refine(allowsDomText, unsafeDomText)
     .nullable()
     .optional()
@@ -258,9 +254,10 @@ export const JobIdNumberSchema = z.preprocess(
     }
     return value;
   },
-  z
-    .string()
-    .max(LIMITS.code, { error: `Must be ${LIMITS.code} characters or fewer.` })
+  utf16Bound(z.string(), {
+    max: LIMITS.code,
+    maxError: `Must be ${LIMITS.code} characters or fewer.`,
+  })
     .refine((value) => !hasControlChars(value), {
       error: "Control characters are not allowed.",
     })
@@ -272,9 +269,9 @@ export const JobIdNumberSchema = z.preprocess(
 
 export const BuyerPoLineSchema = z.object({
   id: UuidSchema,
-  sku: z.string().trim().max(LIMITS.sku).default(""),
-  upc: z.string().trim().max(LIMITS.upc).default(""),
-  description: z.string().trim().max(LIMITS.description).default(""),
+  sku: utf16Bound(z.string().trim(), { max: LIMITS.sku }).default(""),
+  upc: utf16Bound(z.string().trim(), { max: LIMITS.upc }).default(""),
+  description: utf16Bound(z.string().trim(), { max: LIMITS.description }).default(""),
   quantity: QuantitySchema,
 });
 export type BuyerPoLine = z.infer<typeof BuyerPoLineSchema>;
@@ -298,24 +295,21 @@ export const PurchaseOrderSchema = z.object({
   createdAt: DateTimeSchema.optional(),
   jobIdNumber: JobIdNumberSchema.optional().default(null),
   projectId: JobIdNumberSchema.optional(),
-  vendor: z.string().trim().max(LIMITS.text).nullable().optional(),
-  carrier: z.string().trim().max(LIMITS.text).nullable().optional(),
+  vendor: utf16Bound(z.string().trim(), { max: LIMITS.text }).nullable().optional(),
+  carrier: utf16Bound(z.string().trim(), { max: LIMITS.text }).nullable().optional(),
   expectedArrivalAt: DateTimeSchema.nullable().optional(),
-  buyerName: z.string().trim().max(LIMITS.name).nullable().optional(),
+  buyerName: utf16Bound(z.string().trim(), { max: LIMITS.name }).nullable().optional(),
   expectationNotes: OptionalNotesSchema,
   expectationStatus: ExpectationStatusSchema.nullable().optional(),
   expectedPalletCount: z.number().int().min(0).nullable().optional(),
   lines: z.array(BuyerPoLineSchema).optional(),
-  uploadedBy: z.string().trim().max(LIMITS.name).optional(),
+  uploadedBy: utf16Bound(z.string().trim(), { max: LIMITS.name }).optional(),
   source: PurchaseOrderSourceSchema.optional(),
 });
 export type PurchaseOrder = z.infer<typeof PurchaseOrderSchema>;
 
 const OptionalBuyerLineText = (max: number) =>
-  z
-    .string()
-    .trim()
-    .max(max)
+  utf16Bound(z.string().trim(), { max })
     .refine((value) => !hasControlChars(value), {
       error: "Control characters are not allowed.",
     })
@@ -396,8 +390,8 @@ export const INBOUND_CANCEL_REQUIRES_BUTTON =
   "This shipment has entered receiving. Cancel the purchase order and type CancelRightMeow.";
 
 export const BackorderLineSchema = z.object({
-  sku: z.string().trim().max(LIMITS.sku).default(""),
-  description: z.string().trim().max(LIMITS.description).default(""),
+  sku: utf16Bound(z.string().trim(), { max: LIMITS.sku }).default(""),
+  description: utf16Bound(z.string().trim(), { max: LIMITS.description }).default(""),
   expectedQuantity: z.number().int().min(0),
   receivedQuantity: z.number().int().min(0),
 });
@@ -413,7 +407,7 @@ export type UpdateInboundPurchaseOrderInput = z.infer<
 
 export const CancelInboundPurchaseOrderInputSchema = z.object({
   id: UuidSchema,
-  confirmText: z.string().max(64),
+  confirmText: utf16Bound(z.string(), { max: 64 }),
 });
 export type CancelInboundPurchaseOrderInput = z.infer<
   typeof CancelInboundPurchaseOrderInputSchema
@@ -423,7 +417,7 @@ export const DeleteInboundPurchaseOrderInputSchema = z
   .object({
     id: UuidSchema,
     confirmText: z.string(),
-    dockConfirmText: z.string().max(64).optional(),
+    dockConfirmText: utf16Bound(z.string(), { max: 64 }).optional(),
   })
   .superRefine((value, ctx) => {
     if (value.confirmText !== INBOUND_DELETE_CONFIRMATION) {
@@ -545,14 +539,14 @@ export const DeliveryScanSchema = z.object({
   latitude: z.number().gte(-90).lte(90).nullable().optional(),
   longitude: z.number().gte(-180).lte(180).nullable().optional(),
   accuracyMeters: z.number().gte(0).nullable().optional(),
-  scannedBy: z.string().trim().max(LIMITS.name).optional(),
+  scannedBy: utf16Bound(z.string().trim(), { max: LIMITS.name }).optional(),
 });
 export type DeliveryScan = z.infer<typeof DeliveryScanSchema>;
 
 export const DeliveryRecordSchema = z.object({
   notes: OptionalNotesSchema,
   updatedAt: DateTimeSchema.optional(),
-  updatedBy: z.string().trim().max(LIMITS.name).optional(),
+  updatedBy: utf16Bound(z.string().trim(), { max: LIMITS.name }).optional(),
   deliveredAt: DateTimeSchema.nullable().optional(),
   scans: z.array(DeliveryScanSchema).default([]),
 });
@@ -618,10 +612,7 @@ export type CreateShippingOrderInput = z.infer<
 
 const OptionalColorSchema = z.preprocess(
   (value) => (value === "" || value === undefined ? null : value),
-  z
-    .string()
-    .trim()
-    .max(LIMITS.code)
+  utf16Bound(z.string().trim(), { max: LIMITS.code })
     .nullable()
     .refine((value) => value == null || (!hasControlChars(value) && !hasHtmlMarkup(value)), {
       error: "Color contains invalid characters.",
@@ -637,7 +628,7 @@ export const InventoryItemSchema = z.object({
   locationId: UuidSchema,
   licensePlateId: UuidSchema.nullable().optional(),
   licensePlateNumber: LicensePlateNumberSchema.nullable().optional(),
-  poNumber: z.string().trim().max(LIMITS.code).nullable().optional(),
+  poNumber: utf16Bound(z.string().trim(), { max: LIMITS.code }).nullable().optional(),
   jobIdNumber: JobIdNumberSchema.optional(),
   cartons: z
     .array(
@@ -700,7 +691,7 @@ function storedTransactionLabel(value: unknown, fallback: string): string {
 /** Known stock movements, plus older rows whose type was stored outside that list. */
 export const InventoryTransactionTypeSchema = z.preprocess(
   (value) => storedTransactionLabel(value, "import"),
-  z.string().min(1).max(64),
+  utf16Bound(z.string(), { min: 1, max: 64 }),
 );
 
 export const InventoryTransactionSchema = z.object({
@@ -722,7 +713,7 @@ export const InventoryTransactionSchema = z.object({
     if (value == null) return undefined;
     const label = storedTransactionLabel(value, "");
     return label || undefined;
-  }, z.string().min(1).max(64).optional()),
+  }, utf16Bound(z.string(), { min: 1, max: 64 }).optional()),
   referenceId: UuidSchema.optional(),
   scannedCode: z.string().optional(),
   createdBy: z.string().optional(),
@@ -791,27 +782,18 @@ export const CreateAdjustmentInputSchema = z.object({
   inventoryItemId: UuidSchema.optional(),
   sku: SkuSchema.optional(),
   upc: UpcSchema.optional(),
-  batch: z
-    .string()
-    .trim()
-    .max(LIMITS.code)
+  batch: utf16Bound(z.string().trim(), { max: LIMITS.code })
     .refine(allowsDomText, unsafeDomText)
     .nullable()
     .optional()
     .transform((value) => (value === "" || value === undefined ? null : value)),
   locationId: UuidSchema.optional(),
-  description: z
-    .string()
-    .trim()
-    .max(LIMITS.description)
+  description: utf16Bound(z.string().trim(), { max: LIMITS.description })
     .refine(allowsDomText, unsafeDomText)
     .optional(),
   notes: OptionalNotesSchema,
   createdBy: z.string().optional(),
-  scannedCode: z
-    .string()
-    .trim()
-    .max(LIMITS.notes)
+  scannedCode: utf16Bound(z.string().trim(), { max: LIMITS.notes })
     .refine(allowsDomText, unsafeDomText)
     .optional(),
   moveDamagedToLocationId: UuidSchema.optional(),
@@ -825,10 +807,7 @@ export const MoveInventoryInputSchema = z.object({
   destinationLocationId: UuidSchema,
   quantity: QuantitySchema,
   notes: OptionalNotesSchema,
-  scannedCode: z
-    .string()
-    .trim()
-    .max(LIMITS.notes)
+  scannedCode: utf16Bound(z.string().trim(), { max: LIMITS.notes })
     .refine(allowsDomText, unsafeDomText)
     .optional(),
   createdBy: z.string().optional(),
@@ -859,9 +838,7 @@ const OptionalZoneLabelSchema = z.preprocess(
     const trimmed = value.trim();
     return trimmed === "" ? null : trimmed;
   },
-  z
-    .string()
-    .max(LIMITS.code)
+  utf16Bound(z.string(), { max: LIMITS.code })
     .nullable()
     .refine((value) => value == null || allowsDomText(value), unsafeDomText),
 );
@@ -975,7 +952,7 @@ export const LocationSchema = z.object({
     .default(DEFAULT_RACK_CUBE_CUBIC_INCHES),
   bayId: UuidSchema.nullable().optional(),
   slotKind: SlotKindSchema.nullable().optional(),
-  height: z.string().trim().min(1).max(2).nullable().optional(),
+  height: utf16Bound(z.string().trim(), { min: 1, max: 2 }).nullable().optional(),
   position: z.number().int().min(1).max(9).nullable().optional(),
   side: z.enum(["A", "B"]).nullable().optional(),
 });
@@ -984,10 +961,7 @@ export type Location = z.infer<typeof LocationSchema>;
 export const CreateLocationInputSchema = z.object({
   code: LocationCodeSchema,
   roomId: UuidSchema,
-  description: z
-    .string()
-    .trim()
-    .max(LIMITS.text)
+  description: utf16Bound(z.string().trim(), { max: LIMITS.text })
     .refine(allowsDomText, unsafeDomText)
     .optional(),
   storageClass: StorageClassSchema,
@@ -1048,13 +1022,10 @@ export type CreateBayInput = z.infer<typeof CreateBayInputSchema>;
 export const CreateStructuredLocationInputSchema = z.object({
   bayId: UuidSchema,
   slotKind: SlotKindSchema,
-  height: z.string().trim().min(1).max(2),
+  height: utf16Bound(z.string().trim(), { min: 1, max: 2 }),
   position: z.coerce.number().int().min(1).max(9).optional(),
   side: z.enum(["A", "B"]).optional(),
-  description: z
-    .string()
-    .trim()
-    .max(LIMITS.text)
+  description: utf16Bound(z.string().trim(), { max: LIMITS.text })
     .refine(allowsDomText, unsafeDomText)
     .optional(),
   storageClass: StorageClassSchema.optional(),
@@ -1169,10 +1140,7 @@ export type Room = z.infer<typeof RoomSchema>;
 
 export const CreateRoomInputSchema = z.object({
   name: NonEmptyStringSchema,
-  description: z
-    .string()
-    .trim()
-    .max(LIMITS.text)
+  description: utf16Bound(z.string().trim(), { max: LIMITS.text })
     .refine(allowsDomText, unsafeDomText)
     .optional(),
 });
@@ -1201,7 +1169,7 @@ export const UserSchema = z.object({
   name: PersonNameSchema,
   username: UsernameSchema,
   email: EmailSchema,
-  passwordHash: z.string().min(1).max(512).meta({ scope: "private" }),
+  passwordHash: utf16Bound(z.string(), { min: 1, max: 512 }).meta({ scope: "private" }),
   role: UserRoleSchema,
   division: DivisionSchema.optional(),
   siteId: UuidSchema.optional(),
@@ -1319,7 +1287,7 @@ export type UpdateUserInput = z.infer<typeof UpdateUserInputSchema>;
 export const ItemCubeSchema = z.object({
   sku: SkuSchema,
   division: DivisionSchema.optional(),
-  description: z.string().trim().max(LIMITS.description).default(""),
+  description: utf16Bound(z.string().trim(), { max: LIMITS.description }).default(""),
   lengthInches: z.number().positive(),
   widthInches: z.number().positive(),
   heightInches: z.number().positive(),
@@ -1332,10 +1300,7 @@ export type ItemCube = z.infer<typeof ItemCubeSchema>;
 
 export const CubeItemInputSchema = z.object({
   sku: SkuSchema,
-  description: z
-    .string()
-    .trim()
-    .max(LIMITS.description)
+  description: utf16Bound(z.string().trim(), { max: LIMITS.description })
     .refine(allowsDomText, unsafeDomText)
     .optional()
     .default(""),
@@ -1369,9 +1334,9 @@ export const CustomerOrderLineSchema = z.object({
   sku: SkuSchema,
   upc: UpcSchema,
   description: DescriptionSchema,
-  manufacturer: z.string().trim().max(LIMITS.text).default(""),
+  manufacturer: utf16Bound(z.string().trim(), { max: LIMITS.text }).default(""),
   color: OptionalColorSchema,
-  batch: z.string().trim().max(LIMITS.code).nullable().default(null),
+  batch: utf16Bound(z.string().trim(), { max: LIMITS.code }).nullable().default(null),
   locationId: UuidSchema,
   quantity: QuantitySchema,
   licensePlateNumber: LicensePlateNumberSchema.nullable().optional(),
@@ -1424,7 +1389,7 @@ export const PickRequestSchema = z.object({
   printerName: NonEmptyStringSchema,
   requestedAt: DateTimeSchema,
   completedAt: DateTimeSchema.nullable().default(null),
-  completedBy: z.string().trim().max(LIMITS.name).optional(),
+  completedBy: utf16Bound(z.string().trim(), { max: LIMITS.name }).optional(),
 });
 export type PickRequest = z.infer<typeof PickRequestSchema>;
 
@@ -1523,9 +1488,7 @@ const PriceTextSchema = z.preprocess(
     const trimmed = value.trim();
     return trimmed === "" ? null : trimmed;
   },
-  z
-    .string()
-    .max(32)
+  utf16Bound(z.string(), { max: 32 })
     .refine((value) => !hasControlChars(value) && !hasHtmlMarkup(value), {
       error: "Price contains invalid characters.",
     })
@@ -1533,9 +1496,9 @@ const PriceTextSchema = z.preprocess(
 );
 
 export const PurchaseDocumentLineSchema = z.object({
-  sku: z.string().trim().max(LIMITS.sku).default(""),
-  upc: z.string().trim().max(LIMITS.upc).default(""),
-  description: z.string().trim().max(LIMITS.description).default(""),
+  sku: utf16Bound(z.string().trim(), { max: LIMITS.sku }).default(""),
+  upc: utf16Bound(z.string().trim(), { max: LIMITS.upc }).default(""),
+  description: utf16Bound(z.string().trim(), { max: LIMITS.description }).default(""),
   quantity: QuantitySchema,
   unitPrice: PriceTextSchema.default(null).meta({ scope: "private" }),
   extendedPrice: PriceTextSchema.default(null).meta({ scope: "private" }),
@@ -1557,7 +1520,7 @@ export const PurchaseDocumentSchema = z.object({
   lines: z.array(PurchaseDocumentLineSchema).max(200).default([]),
   inboundLoadId: UuidSchema.nullable().optional(),
   createdAt: DateTimeSchema,
-  createdBy: z.string().trim().max(LIMITS.name).optional(),
+  createdBy: utf16Bound(z.string().trim(), { max: LIMITS.name }).optional(),
 });
 export type PurchaseDocument = z.infer<typeof PurchaseDocumentSchema>;
 
@@ -1575,7 +1538,7 @@ export const SiteTransferSchema = z.object({
   sourceLocationId: UuidSchema,
   destinationSiteId: UuidSchema,
   destinationLocationId: UuidSchema,
-  orderedBy: z.string().trim().min(1).max(LIMITS.name),
+  orderedBy: utf16Bound(z.string().trim(), { min: 1, max: LIMITS.name }),
   orderedAt: DateTimeSchema,
   notes: OptionalNotesSchema,
 });
@@ -1608,11 +1571,11 @@ export const FacilityTransferLineSchema = z.object({
   sku: SkuSchema,
   upc: UpcSchema.optional(),
   batch: z.string().trim().nullable().default(null),
-  description: z.string().trim().max(LIMITS.description).default(""),
+  description: utf16Bound(z.string().trim(), { max: LIMITS.description }).default(""),
   manufacturer: OptionalSafeTextSchema,
   color: z.preprocess(
     (value) => (value == null || value === "" ? null : value),
-    z.string().trim().max(LIMITS.code).nullable(),
+    utf16Bound(z.string().trim(), { max: LIMITS.code }).nullable(),
   ),
   quantityLoaded: QuantitySchema,
   quantityReceived: NonNegativeCountSchema.default(0),
@@ -1629,11 +1592,11 @@ export const FacilityTransferSchema = z.object({
   trailerCode: z.string().regex(/^TN\d{6}$/),
   sourceSiteId: UuidSchema,
   destinationSiteId: UuidSchema,
-  sourceNomenclature: z.string().trim().min(1).max(LIMITS.code),
-  destinationNomenclature: z.string().trim().min(1).max(LIMITS.code),
-  loadedBy: z.string().trim().min(1).max(LIMITS.name),
+  sourceNomenclature: utf16Bound(z.string().trim(), { min: 1, max: LIMITS.code }),
+  destinationNomenclature: utf16Bound(z.string().trim(), { min: 1, max: LIMITS.code }),
+  loadedBy: utf16Bound(z.string().trim(), { min: 1, max: LIMITS.name }),
   loadedAt: DateTimeSchema,
-  receivedBy: z.string().trim().min(1).max(LIMITS.name).optional(),
+  receivedBy: utf16Bound(z.string().trim(), { min: 1, max: LIMITS.name }).optional(),
   receivedAt: DateTimeSchema.optional(),
   notes: OptionalNotesSchema,
   lines: z.array(FacilityTransferLineSchema).min(1).max(200),
@@ -1643,7 +1606,7 @@ export type FacilityTransfer = z.infer<typeof FacilityTransferSchema>;
 export const LoadFacilityTransferInputSchema = z.object({
   inventoryItemId: UuidSchema,
   destinationSiteId: UuidSchema,
-  trailerCode: z.string().trim().min(1).max(20),
+  trailerCode: utf16Bound(z.string().trim(), { min: 1, max: 20 }),
   quantity: QuantitySchema,
   notes: OptionalNotesSchema,
   confirmLargeInput: z.boolean().optional().default(false),
