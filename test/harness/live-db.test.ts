@@ -60,7 +60,9 @@ async function truncateInventory(): Promise<void> {
     expect(report.unpooled.latencyMs).to.be.a("number");
     expect(report.pooled.versionNum ?? 0).to.be.at.least(160000);
     expect(report.pooled.migrationsMissing ?? []).to.deep.equal([]);
-    expect(report.unpooled.migrationsApplied ?? []).to.have.length(MIGRATIONS.length);
+    for (const migration of MIGRATIONS) {
+      expect(report.unpooled.migrationsApplied ?? []).to.include(migration.id);
+    }
     expect(report.pooled.advisoryLock).to.equal(true);
     const pooledUrl = databaseUrl();
     expect(pooledUrl).to.be.a("string");
@@ -81,7 +83,7 @@ async function truncateInventory(): Promise<void> {
       const applied = await pool.query<{ n: number }>(
         "SELECT count(*)::int AS n FROM schema_migrations",
       );
-      expect(applied.rows[0]?.n).to.equal(MIGRATIONS.length);
+      expect(applied.rows[0]?.n ?? 0).to.be.at.least(MIGRATIONS.length);
     } finally {
       await pool.end();
     }

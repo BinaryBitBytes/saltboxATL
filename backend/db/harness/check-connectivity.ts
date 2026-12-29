@@ -5,6 +5,7 @@ import {
   createPool,
   databaseUrl,
   inspectDatabaseTls,
+  readTlsActive,
   unpooledDatabaseUrl,
 } from "@/backend/server/db";
 import { fail, printJson } from "@/backend/db/harness/cli";
@@ -47,9 +48,7 @@ async function checkEndpoint(
       const versionNum = await client.query<{ server_version_num: string }>(
         "SHOW server_version_num",
       );
-      const ssl = await client.query<{ ssl: boolean }>(
-        "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
-      );
+      const tlsActive = await readTlsActive(client);
       await client.query("SELECT pg_advisory_xact_lock($1)", [1396789333]);
       const applied = await client.query<{ id: string }>(
         "SELECT id FROM schema_migrations ORDER BY id",
@@ -60,7 +59,6 @@ async function checkEndpoint(
         (id) => !appliedIds.includes(id),
       );
       const versionNumber = Number(versionNum.rows[0]?.server_version_num ?? 0);
-      const tlsActive = ssl.rows[0]?.ssl === true;
       const remoteNeedsTls = !tls.localhost;
       const ok =
         missing.length === 0 &&

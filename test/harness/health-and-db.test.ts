@@ -6,6 +6,7 @@ import {
   inspectDatabaseTls,
   requirePostgres,
   resetMigratedForTests,
+  socketTlsActive,
 } from "@/backend/server/db";
 import { GET } from "@/app/api/health/route";
 
@@ -66,6 +67,19 @@ describe("database health and fail-closed guards", () => {
     expect(result.body.error).to.be.a("string");
     const response = await GET();
     expect(response.status).to.equal(503);
+  });
+
+  it("treats an encrypted client socket as TLS even when the backend proxy hides pg_stat_ssl", () => {
+    expect(
+      socketTlsActive({
+        connection: { stream: { encrypted: true } },
+      } as never),
+    ).to.equal(true);
+    expect(
+      socketTlsActive({
+        connection: { stream: { encrypted: false } },
+      } as never),
+    ).to.equal(false);
   });
 
   it("treats localhost URLs as TLS-optional and remote URLs as TLS-aware", () => {

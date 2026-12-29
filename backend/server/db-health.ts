@@ -3,6 +3,7 @@ import {
   applyLocalTimeouts,
   ensureDatabase,
   getPool,
+  readTlsActive,
   requirePostgres,
   usesPostgres,
 } from "@/backend/server/db";
@@ -71,9 +72,7 @@ export async function checkDatabaseHealth(): Promise<HealthResult> {
       const migrations = await client.query<{ n: number }>(
         "SELECT count(*)::int AS n FROM schema_migrations",
       );
-      const ssl = await client.query<{ ssl: boolean }>(
-        "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
-      );
+      const tlsActive = await readTlsActive(client);
       const now = await client.query<{ now: string }>("SELECT now()::text AS now");
       await client.query("COMMIT");
       return {
@@ -87,7 +86,7 @@ export async function checkDatabaseHealth(): Promise<HealthResult> {
           migrationsApplied: migrations.rows[0]?.n ?? 0,
           migrationsExpected: MIGRATIONS.length,
           postgresVersion: version.rows[0]?.server_version,
-          tlsActive: ssl.rows[0]?.ssl === true,
+          tlsActive,
           serverTime: now.rows[0]?.now,
         },
       };

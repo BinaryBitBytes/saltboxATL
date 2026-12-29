@@ -179,6 +179,27 @@ function migrationSql(file: string): string {
   return fs.readFileSync(path.join(process.cwd(), "backend/db", file), "utf8");
 }
 
+type TlsAwareClient = PoolClient & {
+  ssl?: boolean;
+  connection?: { stream?: { encrypted?: boolean } };
+};
+
+/**
+ * Neon terminates TLS at the proxy, so `pg_stat_ssl` on the backend can be
+ * false even when the client socket is encrypted. Treat either signal as TLS.
+ */
+export function socketTlsActive(client: PoolClient): boolean {
+  const aware = client as TlsAwareClient;
+  return aware.connection?.stream?.encrypted === true || aware.ssl === true;
+}
+
+export async function readTlsActive(client: PoolClient): Promise<boolean> {
+  const ssl = await client.query<{ ssl: boolean }>(
+    "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+  );
+  return ssl.rows[0]?.ssl === true || socketTlsActive(client);
+}
+
 export async function applyLocalTimeouts(client: PoolClient): Promise<void> {
   const timeouts = poolTimeouts();
   await client.query("SELECT set_config('statement_timeout', $1, true)", [
