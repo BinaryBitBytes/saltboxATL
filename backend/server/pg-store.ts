@@ -734,7 +734,10 @@ async function loadSeededSystem(client: PoolClient): Promise<InventorySystem> {
     system.rooms.length === 0 &&
     system.users.length === 0 &&
     system.inventoryItems.length === 0;
-  if (empty && !autoImportDisabled()) {
+  if (empty && autoImportDisabled()) {
+    return system;
+  }
+  if (empty) {
     system = await readAssembledSystem();
   }
   const defaultsChanged = ensureSystemDefaults(system);

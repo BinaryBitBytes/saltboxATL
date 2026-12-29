@@ -10,6 +10,7 @@ import { utf16Length } from "@/lib/validation/utf16";
 import { extensionForMime, sniffImageMime } from "@/lib/photos/image";
 import { isPdf } from "@/lib/documents/pdf-text";
 import { locationSiteId, primarySiteId } from "@/lib/sites/database";
+import { resolvePhotoOwner } from "@/lib/photos/owner";
 import { divisionOf } from "@/lib/divisions";
 import { sha256Hex } from "@/backend/server/storage/types";
 import { argValue, fail, printJson } from "@/backend/db/harness/cli";
@@ -206,23 +207,19 @@ function checkIntegrity(
       issues.push(issue("fk", `Transaction ${txn.id} references missing location ${txn.locationId}.`));
     }
     if (txn.inventoryItemId && !itemIds.has(txn.inventoryItemId)) {
-      issues.push(
-        issue("fk", `Transaction ${txn.id} references missing inventory item ${txn.inventoryItemId}.`),
+      warnings.push(
+        issue(
+          "historical-item",
+          `Transaction ${txn.id} references deleted inventory item ${txn.inventoryItemId}.`,
+        ),
       );
     }
   }
 
-  const receivingIds = new Set(system.receivingOrders.map((order) => order.id));
-  const shippingIds = new Set(system.shippingOrders.map((order) => order.id));
   for (const photo of system.photos) {
-    const owners =
-      photo.ownerType === "receiving-order"
-        ? receivingIds
-        : photo.ownerType === "shipping-order"
-          ? shippingIds
-          : itemIds;
-    if (!owners.has(photo.ownerId)) {
-      issues.push(issue("fk", `Photo ${photo.id} references missing owner ${photo.ownerId}.`));
+    const owner = resolvePhotoOwner(system, photo.ownerType, photo.ownerId);
+    if (!owner.ok) {
+      issues.push(issue("fk", `Photo ${photo.id}: ${owner.error}`));
     }
   }
 

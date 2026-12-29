@@ -7,6 +7,7 @@ import type { InventorySystem } from "@/lib/inventory-schema";
 export const FIXTURE_PDF_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
 export const FIXTURE_PHOTO_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2";
 export const FIXTURE_TXN_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3";
+export const FIXTURE_ADJUSTMENT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa6";
 export const LEADING_SKU = "000123";
 export const LEADING_UPC = "000111222333";
 
@@ -51,6 +52,23 @@ export async function buildFixtureSystem(): Promise<InventorySystem> {
     quantityAfter: 2,
     createdBy: "Harness",
   });
+  system.transactions.push({
+    id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa7",
+    type: "damage",
+    occurredAt: "2026-01-02T03:04:05Z",
+    sku: LEADING_SKU,
+    upc: LEADING_UPC,
+    batch: null,
+    inventoryItemId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4",
+    locationId: location.id,
+    destinationLocationId: null,
+    quantityDelta: 0,
+    quantityBefore: 2,
+    quantityAfter: 2,
+    referenceType: "adjustment",
+    referenceId: FIXTURE_ADJUSTMENT_ID,
+    createdBy: "Harness",
+  });
   system.purchaseDocuments.push({
     id: FIXTURE_PDF_ID,
     purchaseOrderNumber: "PO-HARNESS",
@@ -68,7 +86,7 @@ export async function buildFixtureSystem(): Promise<InventorySystem> {
   system.photos.push({
     id: FIXTURE_PHOTO_ID,
     ownerType: "adjustment",
-    ownerId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4",
+    ownerId: FIXTURE_ADJUSTMENT_ID,
     documentKind: "freight-proof",
     originalName: "proof.jpg",
     mimeType: "image/jpeg",

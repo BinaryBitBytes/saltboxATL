@@ -29,6 +29,16 @@ function encodeKey(key: string): string {
     .join("/");
 }
 
+function canonicalQuery(url: URL): string {
+  return [...url.searchParams.entries()]
+    .sort(([leftKey, leftValue], [rightKey, rightValue]) => {
+      const keyOrder = leftKey.localeCompare(rightKey);
+      return keyOrder !== 0 ? keyOrder : leftValue.localeCompare(rightValue);
+    })
+    .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+    .join("&");
+}
+
 export class S3CompatibleStorageAdapter implements BinaryStorageAdapter {
   readonly kind = "s3" as const;
 
@@ -65,7 +75,7 @@ export class S3CompatibleStorageAdapter implements BinaryStorageAdapter {
     const canonicalRequest = [
       method,
       url.pathname,
-      url.searchParams.toString(),
+      canonicalQuery(url),
       canonicalHeaders,
       signedHeaderNames.join(";"),
       payloadHash,
@@ -85,7 +95,9 @@ export class S3CompatibleStorageAdapter implements BinaryStorageAdapter {
     headers.authorization =
       `AWS4-HMAC-SHA256 Credential=${this.config.accessKeyId}/${credentialScope}, ` +
       `SignedHeaders=${signedHeaderNames.join(";")}, Signature=${signature}`;
-    return this.fetchImpl(url, {
+    const requestUrl = new URL(url.toString());
+    requestUrl.search = canonicalQuery(url);
+    return this.fetchImpl(requestUrl, {
       method,
       headers,
       body: body ? Buffer.from(body) : undefined,
@@ -147,6 +159,9 @@ export class S3CompatibleStorageAdapter implements BinaryStorageAdapter {
       keys.push(...[...xml.matchAll(/<Key>([^<]+)<\/Key>/g)].map((match) => match[1] ?? ""));
       const truncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
       const next = xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/);
+      if (truncated && !next?.[1]) {
+        throw new Error("Object storage list was truncated without a continuation token.");
+      }
       continuation = truncated ? next?.[1] : undefined;
     } while (continuation);
     const objects: BinaryObject[] = [];

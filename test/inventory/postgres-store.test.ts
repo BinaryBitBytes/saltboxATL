@@ -217,6 +217,7 @@ describe("postgresql inventory mapping", () => {
   });
 
   it("writes and reads inventory through PostgreSQL when DATABASE_URL is set", async function () {
+    this.timeout(60_000);
     if (!usesPostgres()) {
       this.skip();
     }

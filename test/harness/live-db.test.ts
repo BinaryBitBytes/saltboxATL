@@ -21,6 +21,7 @@ import { validateSnapshot } from "@/backend/db/harness/validate-snapshot";
 import { verifyParity } from "@/backend/db/harness/verify-parity";
 import { INVENTORY_TABLES } from "@/backend/db/harness/tables";
 import { writeLegacyFixture } from "@/test/harness/fixture";
+import { readFromPostgres } from "@/backend/server/pg-store";
 import { GET } from "@/app/api/health/route";
 
 const live = Boolean(process.env.DATABASE_URL?.trim());
@@ -194,6 +195,85 @@ async function resetToFreshlyMigrated(): Promise<void> {
     } finally {
       await rm(dataDir, { recursive: true, force: true });
       await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails verify when Postgres has an unexpected non-demo user", async () => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), "saltbox-live-user-"));
+    try {
+      await writeLegacyFixture(dataDir);
+      await truncateInventory();
+      await backfillFromSnapshot({ dataDir, dryRun: false });
+      const url = unpooledDatabaseUrl();
+      const pool = createPool(url!);
+      try {
+        await pool.query(
+          `INSERT INTO users (id, name, username, email, password_hash, role, is_active, division)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa88",
+            "Unexpected User",
+            "unexpected",
+            "unexpected@example.com",
+            "scrypt:not-a-real-hash",
+            "user",
+            true,
+            "hyperscale",
+          ],
+        );
+        const report = await verifyParity({ dataDir });
+        expect(report.ok).to.equal(false);
+        expect(report.diffs.some((diff) => diff.path === "users.unexpected@example.com")).to.equal(
+          true,
+        );
+      } finally {
+        await pool.query("DELETE FROM users WHERE email = $1", ["unexpected@example.com"]);
+        await pool.end();
+      }
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails verify when a site_databases row is missing", async () => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), "saltbox-live-site-"));
+    try {
+      await writeLegacyFixture(dataDir);
+      await truncateInventory();
+      await backfillFromSnapshot({ dataDir, dryRun: false });
+      const url = unpooledDatabaseUrl();
+      const pool = createPool(url!);
+      try {
+        const deleted = await pool.query(
+          "DELETE FROM site_databases WHERE database_name = (SELECT database_name FROM site_databases ORDER BY database_name LIMIT 1) RETURNING database_name",
+        );
+        expect(deleted.rowCount).to.equal(1);
+        const report = await verifyParity({ dataDir });
+        expect(report.ok).to.equal(false);
+        expect(report.jsonbParity).to.equal(false);
+      } finally {
+        await pool.end();
+      }
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not seed an empty Postgres database when auto-import is disabled", async () => {
+    const previous = process.env.SALTBOX_DISABLE_AUTO_IMPORT;
+    process.env.SALTBOX_DISABLE_AUTO_IMPORT = "true";
+    try {
+      await truncateInventory();
+      await closePool();
+      resetMigratedForTests();
+      const system = await readFromPostgres();
+      expect(system.users).to.have.length(0);
+      expect(system.inventoryItems).to.have.length(0);
+      expect(system.rooms).to.have.length(0);
+    } finally {
+      if (previous === undefined) delete process.env.SALTBOX_DISABLE_AUTO_IMPORT;
+      else process.env.SALTBOX_DISABLE_AUTO_IMPORT = previous;
+      await closePool();
     }
   });
 

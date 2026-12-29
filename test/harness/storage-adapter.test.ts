@@ -85,6 +85,63 @@ describe("binary storage adapter", () => {
     resetBinaryStorageForTests();
   });
 
+  it("sorts SigV4 query parameters and rejects a truncated list without a continuation token", async () => {
+    const urls: string[] = [];
+    const adapter = new S3CompatibleStorageAdapter(
+      {
+        bucket: "saltbox",
+        endpoint: "https://storage.example.invalid",
+        region: "us-east-2",
+        accessKeyId: "AKIATEST",
+        secretAccessKey: "secret",
+      },
+      (async (input) => {
+        urls.push(String(input));
+        if (urls.length === 1) {
+          return new Response(
+            "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>page-2</NextContinuationToken><Contents><Key>photos/a.jpg</Key></Contents></ListBucketResult>",
+            { status: 200 },
+          );
+        }
+        if (String(input).includes("continuation-token=page-2")) {
+          return new Response(
+            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+            { status: 200 },
+          );
+        }
+        return new Response(Buffer.from(jpegBytes()), { status: 200 });
+      }) as typeof fetch,
+    );
+    await adapter.list("photos");
+    const pageTwo = urls.find((url) => url.includes("continuation-token=page-2"));
+    expect(pageTwo).to.be.a("string");
+    const query = pageTwo!.split("?")[1] ?? "";
+    expect(query.startsWith("continuation-token=")).to.equal(true);
+    expect(query.indexOf("continuation-token=")).to.be.lessThan(query.indexOf("list-type="));
+    expect(query.indexOf("list-type=")).to.be.lessThan(query.indexOf("prefix="));
+
+    const broken = new S3CompatibleStorageAdapter(
+      {
+        bucket: "saltbox",
+        endpoint: "https://storage.example.invalid",
+        region: "us-east-2",
+        accessKeyId: "AKIATEST",
+        secretAccessKey: "secret",
+      },
+      (async () =>
+        new Response("<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>", {
+          status: 200,
+        })) as typeof fetch,
+    );
+    try {
+      await broken.list("photos");
+      expect.fail("truncated list without a continuation token should fail");
+    } catch (error) {
+      expect(error).to.be.instanceOf(Error);
+      expect((error as Error).message).to.match(/continuation token/);
+    }
+  });
+
   it("signs S3-compatible requests without extra runtime dependencies", async () => {
     const calls: Array<{ url: string; method?: string }> = [];
     const adapter = new S3CompatibleStorageAdapter(

@@ -207,6 +207,29 @@ describe("harness snapshot validator", () => {
     });
   });
 
+  it("accepts a valid adjustment/damage photo owned by an adjustment reference", async () => {
+    await withTempDir(async (directory) => {
+      await writeLegacyFixture(directory);
+      const result = await validateSnapshot(directory);
+      expect(result.ok, result.issues.map((issue) => issue.message).join("; ")).to.equal(true);
+    });
+  });
+
+  it("warns when a historical transaction references a deleted inventory item", async () => {
+    await withTempDir(async (directory) => {
+      const system = await writeLegacyFixture(directory);
+      system.transactions[0]!.inventoryItemId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa99";
+      await writeFile(
+        path.join(directory, "inventory.json"),
+        `${JSON.stringify(system, null, 2)}\n`,
+        "utf8",
+      );
+      const result = await validateSnapshot(directory);
+      expect(result.ok, result.issues.map((issue) => issue.message).join("; ")).to.equal(true);
+      expect(result.warnings.some((issue) => issue.code === "historical-item")).to.equal(true);
+    });
+  });
+
   it("never mutates source snapshot files", async () => {
     await withTempDir(async (directory) => {
       await writeLegacyFixture(directory);

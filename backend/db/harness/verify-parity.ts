@@ -17,7 +17,7 @@ import { argValue, fail, printJson } from "@/backend/db/harness/cli";
 import { loadSnapshotReadOnly } from "@/backend/db/harness/snapshot";
 import { countTables } from "@/backend/db/harness/backfill";
 import { PARITY_TABLES } from "@/backend/db/harness/tables";
-import { validateSnapshot, type BinaryManifestEntry } from "@/backend/db/harness/validate-snapshot";
+import { validateSnapshot } from "@/backend/db/harness/validate-snapshot";
 import { storageBinaryManifest } from "@/backend/db/harness/binaries";
 
 export type ParityDiff = {
@@ -236,6 +236,15 @@ export async function verifyParity(options: {
       } else {
         comparablePostgres.users = postgres.users.filter((user) => sourceEmails.has(user.email));
       }
+      for (const user of postgres.users) {
+        const expectedDemo = !demoUsersDisabled() && demoEmails.has(user.email);
+        if (!sourceEmails.has(user.email) && !expectedDemo) {
+          diffs.push({
+            path: `users.${user.email}`,
+            message: "Postgres contains a user who is not in the source snapshot or the expected demo-user set.",
+          });
+        }
+      }
 
       const sourceCounts = entityCounts(expected);
       const postgresCounts = entityCounts(comparablePostgres);
@@ -271,6 +280,26 @@ export async function verifyParity(options: {
 
       let jsonbParity = true;
       const partitioned = partitionSiteDatabases(comparablePostgres);
+      const expectedSiteNames = new Set(partitioned.map((entry) => entry.databaseName));
+      const payloadNames = new Set(payloads.rows.map((row) => row.database_name));
+      for (const name of expectedSiteNames) {
+        if (!payloadNames.has(name)) {
+          jsonbParity = false;
+          diffs.push({
+            path: `site_databases.${name}`,
+            message: "Expected site_databases row is missing.",
+          });
+        }
+      }
+      for (const name of payloadNames) {
+        if (!expectedSiteNames.has(name)) {
+          jsonbParity = false;
+          diffs.push({
+            path: `site_databases.${name}`,
+            message: "Unexpected extra site_databases row.",
+          });
+        }
+      }
       for (const row of payloads.rows) {
         const document = parseSiteDatabase(row.payload);
         const normalized = partitioned.find((entry) => entry.databaseName === document.databaseName);
