@@ -5,6 +5,7 @@ import { InventorySystemSchema, type InventorySystem } from "@/lib/inventory-sch
 import {
   applySiteDocuments,
   parseSiteDatabase,
+  siteDatabaseName,
   type SiteDatabaseDocument,
 } from "@/lib/sites/database";
 
@@ -22,7 +23,7 @@ type Manifest = {
   databases: Array<{ databaseName: string; siteId: string; division: string }>;
 };
 
-function siteDir(dataDir: string): string {
+export function siteDir(dataDir: string): string {
   const override = process.env.SALTBOX_SITE_DATABASE_DIR?.trim();
   if (override && path.resolve(dataDir) === path.resolve(process.env.SALTBOX_JSON_DATA_DIR || path.join(process.cwd(), "data"))) {
     return override;
@@ -45,6 +46,34 @@ async function fileExists(filePath: string): Promise<boolean> {
   }
 }
 
+async function directoryExists(dirPath: string): Promise<boolean> {
+  try {
+    const info = await stat(dirPath);
+    return info.isDirectory();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function listSiteJsonFiles(dirPath: string): Promise<string[]> {
+  if (!(await directoryExists(dirPath))) return [];
+  const entries = await readdir(dirPath, { withFileTypes: true });
+  return entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".json") && entry.name !== "manifest.json")
+    .map((entry) => entry.name.replace(/\.json$/, ""))
+    .sort();
+}
+
+function catalogLooksPartitioned(catalog: InventorySystem): boolean {
+  return (
+    (catalog.sites ?? []).length > 0 &&
+    catalog.rooms.length === 0 &&
+    catalog.locations.length === 0 &&
+    catalog.inventoryItems.length === 0
+  );
+}
+
 /**
  * Read a frozen JSON snapshot without seeding demo users, writing files, or
  * calling the app's mutating JSON readers.
@@ -56,21 +85,62 @@ export async function loadSnapshotReadOnly(dataDir: string): Promise<LoadedSnaps
   }
   const rawCatalog = await readJson(catalogPath);
   const catalog = InventorySystemSchema.parse(rawCatalog);
-  const manifestPath = path.join(siteDir(dataDir), "manifest.json");
-  if (!(await fileExists(manifestPath))) {
+  const databasesDir = siteDir(dataDir);
+  const manifestPath = path.join(databasesDir, "manifest.json");
+  const siteFiles = await listSiteJsonFiles(databasesDir);
+  const manifestPresent = await fileExists(manifestPath);
+
+  if (!manifestPresent) {
+    if (
+      siteFiles.length > 0 ||
+      (await directoryExists(databasesDir)) ||
+      catalogLooksPartitioned(catalog)
+    ) {
+      throw new Error(
+        "site-databases/manifest.json is missing while site database files or catalog sites are present. Refusing to fall back to legacy mode.",
+      );
+    }
     return { layout: "legacy", dataDir, system: catalog, rawCatalog };
   }
+
   const manifest = (await readJson(manifestPath)) as Manifest;
   if (!manifest || manifest.version !== 1 || !Array.isArray(manifest.databases)) {
     throw new Error("Site database manifest is invalid.");
   }
+
+  const manifestNames = manifest.databases.map((entry) => entry.databaseName).sort();
+  const catalogNames = (catalog.sites ?? [])
+    .map((site) => site.databaseName ?? siteDatabaseName(site))
+    .sort();
+  const fileNames = [...siteFiles].sort();
+  const missingFromManifest = [
+    ...catalogNames.filter((name) => !manifestNames.includes(name)),
+    ...fileNames.filter((name) => !manifestNames.includes(name)),
+  ];
+  const missingFiles = manifestNames.filter((name) => !fileNames.includes(name));
+  const missingCatalog = manifestNames.filter((name) => !catalogNames.includes(name));
+  if (
+    missingFromManifest.length > 0 ||
+    missingFiles.length > 0 ||
+    missingCatalog.length > 0 ||
+    new Set(manifestNames).size !== manifestNames.length
+  ) {
+    throw new Error(
+      "Site database manifest, catalog sites, and site JSON files are not in 1:1 parity.",
+    );
+  }
+
   const documents: SiteDatabaseDocument[] = [];
   for (const entry of manifest.databases) {
-    const documentPath = path.join(siteDir(dataDir), `${entry.databaseName}.json`);
+    const documentPath = path.join(databasesDir, `${entry.databaseName}.json`);
     if (!(await fileExists(documentPath))) {
       throw new Error(`Site database file is missing: ${entry.databaseName}.json`);
     }
-    documents.push(parseSiteDatabase(await readJson(documentPath)));
+    const document = parseSiteDatabase(await readJson(documentPath));
+    if (document.siteId !== entry.siteId) {
+      throw new Error(`Site database ${entry.databaseName} siteId does not match the manifest.`);
+    }
+    documents.push(document);
   }
   return {
     layout: "partitioned",

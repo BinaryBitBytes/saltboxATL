@@ -67,8 +67,8 @@ export async function buildFixtureSystem(): Promise<InventorySystem> {
   });
   system.photos.push({
     id: FIXTURE_PHOTO_ID,
-    ownerType: "receiving-order",
-    ownerId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5",
+    ownerType: "adjustment",
+    ownerId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4",
     documentKind: "freight-proof",
     originalName: "proof.jpg",
     mimeType: "image/jpeg",

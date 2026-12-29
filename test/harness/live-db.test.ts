@@ -1,4 +1,4 @@
-import { cp, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, before } from "mocha";
@@ -185,18 +185,66 @@ async function resetToFreshlyMigrated(): Promise<void> {
       expect(parity.diffs).to.have.length(0);
       const exported = await exportPostgresToJson(outDir, { overwrite: true });
       expect(exported.ok).to.equal(true);
-      await cp(path.join(dataDir, "purchase-documents"), path.join(outDir, "purchase-documents"), {
-        recursive: true,
-      });
-      await cp(path.join(dataDir, "photos"), path.join(outDir, "photos"), { recursive: true });
       const revalidated = await validateSnapshot(outDir);
       expect(
         revalidated.ok,
         revalidated.issues.map((issue) => issue.message).join("; "),
       ).to.equal(true);
+      expect(revalidated.issues.some((issue) => issue.code === "binary-missing")).to.equal(false);
     } finally {
       await rm(dataDir, { recursive: true, force: true });
       await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails verify when normalized quantity, division, or password_hash is tampered", async () => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), "saltbox-live-tamper-"));
+    try {
+      await writeLegacyFixture(dataDir);
+      await truncateInventory();
+      await backfillFromSnapshot({ dataDir, dryRun: false });
+      const url = unpooledDatabaseUrl();
+      const pool = createPool(url!);
+      try {
+        await pool.query("UPDATE inventory_items SET quantity = quantity + 1 WHERE sku = $1", [
+          "000123",
+        ]);
+        let report = await verifyParity({ dataDir });
+        expect(report.ok).to.equal(false);
+        await pool.query("UPDATE inventory_items SET quantity = quantity - 1 WHERE sku = $1", [
+          "000123",
+        ]);
+
+        await pool.query(
+          "UPDATE inventory_transactions SET division = 'security' WHERE sku = $1",
+          ["000123"],
+        );
+        report = await verifyParity({ dataDir });
+        expect(report.ok).to.equal(false);
+        await pool.query(
+          "UPDATE inventory_transactions SET division = 'hyperscale' WHERE sku = $1",
+          ["000123"],
+        );
+
+        const original = await pool.query<{ password_hash: string }>(
+          "SELECT password_hash FROM users WHERE email = $1",
+          ["manager@saltbox.local"],
+        );
+        await pool.query("UPDATE users SET password_hash = 'tampered' WHERE email = $1", [
+          "manager@saltbox.local",
+        ]);
+        report = await verifyParity({ dataDir });
+        expect(report.ok).to.equal(false);
+        expect(JSON.stringify(report)).to.not.match(/tampered|scrypt:/);
+        await pool.query("UPDATE users SET password_hash = $1 WHERE email = $2", [
+          original.rows[0]?.password_hash,
+          "manager@saltbox.local",
+        ]);
+      } finally {
+        await pool.end();
+      }
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
     }
   });
 });

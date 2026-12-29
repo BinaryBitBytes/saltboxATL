@@ -1,4 +1,4 @@
-import { readFile, stat } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -7,7 +7,8 @@ import {
 } from "@/lib/inventory-schema";
 import { LIMITS } from "@/lib/validation/limits";
 import { utf16Length } from "@/lib/validation/utf16";
-import { extensionForMime } from "@/lib/photos/image";
+import { extensionForMime, sniffImageMime } from "@/lib/photos/image";
+import { isPdf } from "@/lib/documents/pdf-text";
 import { locationSiteId, primarySiteId } from "@/lib/sites/database";
 import { divisionOf } from "@/lib/divisions";
 import { sha256Hex } from "@/backend/server/storage/types";
@@ -29,9 +30,10 @@ export type BinaryManifestEntry = {
 
 export type SnapshotValidation = {
   ok: boolean;
-  layout: "legacy" | "partitioned";
+  layout: "legacy" | "partitioned" | "unknown";
   dataDir: string;
   issues: SnapshotIssue[];
+  warnings: SnapshotIssue[];
   counts: Record<string, number>;
   binaries: BinaryManifestEntry[];
   sourceHash: string;
@@ -51,7 +53,32 @@ function collectDuplicates(values: string[], label: string, issues: SnapshotIssu
   }
 }
 
+function walkStrings(
+  value: unknown,
+  visit: (text: string, pathLabel: string) => void,
+  pathLabel = "",
+): void {
+  if (typeof value === "string") {
+    visit(value, pathLabel);
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((entry, index) => walkStrings(entry, visit, `${pathLabel}[${index}]`));
+    return;
+  }
+  if (value && typeof value === "object") {
+    for (const [key, entry] of Object.entries(value)) {
+      walkStrings(entry, visit, pathLabel ? `${pathLabel}.${key}` : key);
+    }
+  }
+}
+
 function checkUtf16(system: InventorySystem, issues: SnapshotIssue[]): void {
+  walkStrings(system, (text, pathLabel) => {
+    if (text.includes("\u0000")) {
+      issues.push(issue("nul-byte", `NUL byte is not allowed in ${pathLabel || "snapshot"}.`));
+    }
+  });
   for (const user of system.users) {
     if (utf16Length(user.name) > LIMITS.name) {
       issues.push(issue("utf16-bound", `User name exceeds ${LIMITS.name} UTF-16 units.`));
@@ -60,6 +87,11 @@ function checkUtf16(system: InventorySystem, issues: SnapshotIssue[]): void {
   for (const item of system.inventoryItems) {
     if (utf16Length(item.sku) > LIMITS.sku) {
       issues.push(issue("utf16-bound", `SKU exceeds ${LIMITS.sku} UTF-16 units: ${item.sku}`));
+    }
+    if (item.description && utf16Length(item.description) > LIMITS.description) {
+      issues.push(
+        issue("utf16-bound", `Inventory description exceeds ${LIMITS.description} UTF-16 units.`),
+      );
     }
   }
 }
@@ -84,7 +116,11 @@ function checkLeadingZeros(raw: unknown, parsed: InventorySystem, issues: Snapsh
   }
 }
 
-function checkIntegrity(system: InventorySystem, issues: SnapshotIssue[]): void {
+function checkIntegrity(
+  system: InventorySystem,
+  issues: SnapshotIssue[],
+  warnings: SnapshotIssue[],
+): void {
   const siteIds = new Set((system.sites ?? []).map((site) => site.id));
   const roomIds = new Set(system.rooms.map((room) => room.id));
   const locationIds = new Set(system.locations.map((location) => location.id));
@@ -108,6 +144,18 @@ function checkIntegrity(system: InventorySystem, issues: SnapshotIssue[]): void 
     "license plate code",
     issues,
   );
+  const stockKeys = new Map<string, number>();
+  for (const item of system.inventoryItems) {
+    const key = `${divisionOf(item)}:${item.sku}:${item.batch ?? ""}:${item.locationId}`;
+    stockKeys.set(key, (stockKeys.get(key) ?? 0) + 1);
+  }
+  for (const [key, count] of stockKeys) {
+    if (count > 1) {
+      warnings.push(
+        issue("duplicate-stock", `division + SKU + batch + location is duplicated: ${key}`),
+      );
+    }
+  }
 
   for (const location of system.locations) {
     if (!roomIds.has(location.roomId)) {
@@ -139,6 +187,11 @@ function checkIntegrity(system: InventorySystem, issues: SnapshotIssue[]): void 
       if (!resolved) {
         issues.push(issue("unassignable-site", `Item ${item.sku} cannot be assigned to a site.`));
       }
+      if (divisionOf(item) !== divisionOf(location)) {
+        issues.push(
+          issue("cross-division", `Item ${item.sku} division does not match location ${location.code}.`),
+        );
+      }
     }
     for (const carton of item.cartons ?? []) {
       if (carton.quantity < 0) {
@@ -147,9 +200,29 @@ function checkIntegrity(system: InventorySystem, issues: SnapshotIssue[]): void 
     }
   }
 
+  const itemIds = new Set(system.inventoryItems.map((item) => item.id));
   for (const txn of system.transactions) {
     if (txn.locationId && !locationIds.has(txn.locationId)) {
       issues.push(issue("fk", `Transaction ${txn.id} references missing location ${txn.locationId}.`));
+    }
+    if (txn.inventoryItemId && !itemIds.has(txn.inventoryItemId)) {
+      issues.push(
+        issue("fk", `Transaction ${txn.id} references missing inventory item ${txn.inventoryItemId}.`),
+      );
+    }
+  }
+
+  const receivingIds = new Set(system.receivingOrders.map((order) => order.id));
+  const shippingIds = new Set(system.shippingOrders.map((order) => order.id));
+  for (const photo of system.photos) {
+    const owners =
+      photo.ownerType === "receiving-order"
+        ? receivingIds
+        : photo.ownerType === "shipping-order"
+          ? shippingIds
+          : itemIds;
+    if (!owners.has(photo.ownerId)) {
+      issues.push(issue("fk", `Photo ${photo.id} references missing owner ${photo.ownerId}.`));
     }
   }
 
@@ -189,6 +262,13 @@ async function checkBinary(
         issue("binary-size", `${kind} ${id} size ${bytes.byteLength} does not match metadata ${expectedSize}.`),
       );
     }
+    if (kind === "photo") {
+      if (!sniffImageMime(bytes)) {
+        issues.push(issue("binary-corrupt", `${kind} ${id} is missing a recognized image header.`));
+      }
+    } else if (!isPdf(bytes)) {
+      issues.push(issue("binary-corrupt", `${kind} ${id} is missing a %PDF- header.`));
+    }
     return {
       kind,
       id,
@@ -206,10 +286,53 @@ async function checkBinary(
   }
 }
 
+async function listOrphanBinaries(
+  dataDir: string,
+  expected: Set<string>,
+  issues: SnapshotIssue[],
+): Promise<void> {
+  for (const folder of ["purchase-documents", "photos"] as const) {
+    const directory = path.join(dataDir, folder);
+    let entries;
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const relative = `${folder}/${entry.name}`;
+      if (!expected.has(relative)) {
+        issues.push(issue("orphan-binary", `Unreferenced file ${relative}.`));
+      }
+    }
+  }
+}
+
 export async function validateSnapshot(dataDir: string): Promise<SnapshotValidation> {
   const before = await hashDirectory(dataDir);
   const issues: SnapshotIssue[] = [];
-  const loaded = await loadSnapshotReadOnly(dataDir);
+  const warnings: SnapshotIssue[] = [];
+  let loaded;
+  try {
+    loaded = await loadSnapshotReadOnly(dataDir);
+  } catch (error) {
+    issues.push(
+      issue("snapshot", error instanceof Error ? error.message : "Snapshot could not be read."),
+    );
+    const after = await hashDirectory(dataDir);
+    return {
+      ok: false,
+      layout: "unknown",
+      dataDir,
+      issues,
+      warnings,
+      counts: {},
+      binaries: [],
+      sourceHash: after,
+    };
+  }
   const parsed = InventorySystemSchema.safeParse(loaded.system);
   if (!parsed.success) {
     issues.push(issue("schema", parsed.error.issues[0]?.message ?? "Inventory snapshot failed schema validation."));
@@ -218,7 +341,7 @@ export async function validateSnapshot(dataDir: string): Promise<SnapshotValidat
   checkUtf16(system, issues);
   checkLeadingZeros(loaded.rawCatalog, system, issues);
   checkLeadingZeros({ inventoryItems: system.inventoryItems }, system, issues);
-  checkIntegrity(system, issues);
+  checkIntegrity(system, issues, warnings);
 
   const binaries: BinaryManifestEntry[] = [];
   for (const document of system.purchaseDocuments) {
@@ -255,6 +378,18 @@ export async function validateSnapshot(dataDir: string): Promise<SnapshotValidat
     if (photoFile) binaries.push(photoFile);
   }
 
+  const expectedFiles = new Set<string>();
+  for (const document of system.purchaseDocuments) {
+    expectedFiles.add(`purchase-documents/${document.id}.pdf`);
+    if (document.pricesRedacted) {
+      expectedFiles.add(`purchase-documents/${document.id}.redacted.pdf`);
+    }
+  }
+  for (const photo of system.photos) {
+    expectedFiles.add(`photos/${photo.id}.${extensionForMime(photo.mimeType)}`);
+  }
+  await listOrphanBinaries(dataDir, expectedFiles, issues);
+
   const after = await hashDirectory(dataDir);
   if (before !== after) {
     issues.push(issue("mutated", "Validator mutated the source snapshot."));
@@ -265,6 +400,7 @@ export async function validateSnapshot(dataDir: string): Promise<SnapshotValidat
     layout: loaded.layout,
     dataDir,
     issues,
+    warnings,
     counts: {
       users: system.users.length,
       rooms: system.rooms.length,

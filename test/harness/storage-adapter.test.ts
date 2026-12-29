@@ -65,6 +65,15 @@ describe("binary storage adapter", () => {
     delete process.env.SALTBOX_OBJECT_STORAGE_SECRET_ACCESS_KEY;
     resetBinaryStorageForTests();
     expect(() => createBinaryStorageAdapter()).to.throw(/partially configured/);
+    delete process.env.SALTBOX_OBJECT_STORAGE_BUCKET;
+    delete process.env.SALTBOX_OBJECT_STORAGE_ENDPOINT;
+    delete process.env.SALTBOX_OBJECT_STORAGE_ACCESS_KEY_ID;
+    process.env.AWS_ACCESS_KEY_ID = "unrelated";
+    process.env.AWS_SECRET_ACCESS_KEY = "unrelated";
+    resetBinaryStorageForTests();
+    expect(createBinaryStorageAdapter().kind).to.equal("local-disk");
+    delete process.env.AWS_ACCESS_KEY_ID;
+    delete process.env.AWS_SECRET_ACCESS_KEY;
     if (previous.bucket === undefined) delete process.env.SALTBOX_OBJECT_STORAGE_BUCKET;
     else process.env.SALTBOX_OBJECT_STORAGE_BUCKET = previous.bucket;
     if (previous.endpoint === undefined) delete process.env.SALTBOX_OBJECT_STORAGE_ENDPOINT;

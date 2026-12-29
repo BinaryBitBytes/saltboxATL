@@ -3,20 +3,22 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { InventorySystemSchema, type InventorySystem } from "@/lib/inventory-schema";
 import { asDivision } from "@/lib/divisions";
-import { parseSiteDatabase } from "@/lib/sites/database";
+import { parseSiteDatabase, partitionSiteDatabases } from "@/lib/sites/database";
 import {
   applyLocalTimeouts,
   createPool,
   ensureDatabase,
   unpooledDatabaseUrl,
 } from "@/backend/server/db";
-import { loadSystem } from "@/backend/server/pg-store";
-import { demoUsersDisabled, ensureDemoUsers } from "@/backend/server/seed";
+import { loadNormalizedSystem } from "@/backend/server/pg-store";
+import { demoUsersDisabled } from "@/backend/server/seed";
 import { DEMO_ACCOUNTS } from "@/lib/auth/demo-accounts";
 import { argValue, fail, printJson } from "@/backend/db/harness/cli";
 import { loadSnapshotReadOnly } from "@/backend/db/harness/snapshot";
 import { countTables } from "@/backend/db/harness/backfill";
+import { PARITY_TABLES } from "@/backend/db/harness/tables";
 import { validateSnapshot, type BinaryManifestEntry } from "@/backend/db/harness/validate-snapshot";
+import { storageBinaryManifest } from "@/backend/db/harness/binaries";
 
 export type ParityDiff = {
   path: string;
@@ -33,6 +35,7 @@ export type ParityReport = {
   postgresHash: string;
   jsonbParity: boolean;
   binaryParity: boolean;
+  seededDemoUsers: string[];
   notes: string[];
 };
 
@@ -62,6 +65,10 @@ const ENTITY_KEYS = [
   "allocations",
 ] as const;
 
+function sha256Text(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
 function redactUsers(system: InventorySystem): InventorySystem {
   return {
     ...system,
@@ -75,6 +82,7 @@ function collectionSortKey(value: unknown): string {
   if (typeof record.id === "string") return `id:${record.id}`;
   if (typeof record.sku === "string") return `sku:${record.sku}`;
   if (typeof record.code === "string") return `code:${record.code}`;
+  if (typeof record.databaseName === "string") return `db:${record.databaseName}`;
   return JSON.stringify(record);
 }
 
@@ -109,9 +117,9 @@ function normalizeValue(value: unknown): unknown {
   }
   if (value && typeof value === "object") {
     const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([key, entry]) => key !== "passwordHash" && entry !== undefined)
+      .filter(([key, entry]) => key !== "passwordHash" && entry !== undefined && entry !== null)
       .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, entry]) => [key, entry === null ? null : normalizeValue(entry)]);
+      .map(([key, entry]) => [key, normalizeValue(entry)]);
     return Object.fromEntries(entries);
   }
   return value;
@@ -125,7 +133,26 @@ export function canonicalizeSystem(system: InventorySystem): InventorySystem {
   for (const document of parsed.purchaseDocuments) {
     if (document.inboundLoadId === undefined) document.inboundLoadId = null;
   }
+  for (const txn of parsed.transactions) {
+    txn.cubeForced = txn.cubeForced === true;
+  }
+  for (const item of parsed.inventoryItems) {
+    item.cubeForced = item.cubeForced === true;
+  }
   return stampDivision(redactUsers(parsed)) as InventorySystem;
+}
+
+function canonicalizeSiteDocument(document: ReturnType<typeof parseSiteDatabase>) {
+  const next = parseSiteDatabase(document);
+  for (const txn of next.transactions) {
+    txn.cubeForced = txn.cubeForced === true;
+    txn.division = asDivision(txn.division);
+  }
+  for (const item of next.inventoryItems) {
+    item.cubeForced = item.cubeForced === true;
+    item.division = asDivision(item.division);
+  }
+  return stampDivision(next) as ReturnType<typeof parseSiteDatabase>;
 }
 
 export function canonicalSystemHash(system: InventorySystem): string {
@@ -142,8 +169,12 @@ function entityCounts(system: InventorySystem): Record<string, number> {
   return counts;
 }
 
-function binaryKey(entry: BinaryManifestEntry): string {
+function binaryKey(entry: { kind: string; id: string; sha256: string; size: number }): string {
   return `${entry.kind}:${entry.id}:${entry.sha256}:${entry.size}`;
+}
+
+function passwordDigests(system: InventorySystem): Map<string, string> {
+  return new Map(system.users.map((user) => [user.email, sha256Text(user.passwordHash)]));
 }
 
 export async function verifyParity(options: {
@@ -164,8 +195,8 @@ export async function verifyParity(options: {
   const pool = createPool(url);
   const diffs: ParityDiff[] = [];
   const notes = [
-    "inventory_transactions.division is mapped by mapTransaction and written by saveSystem.",
-    "Password hashes are redacted from parity reports.",
+    "Normalized tables are compared without the site_databases JSONB overlay.",
+    "Password hashes are compared as SHA-256 digests and never printed.",
   ];
   try {
     await ensureDatabase(pool);
@@ -173,25 +204,41 @@ export async function verifyParity(options: {
     try {
       await client.query("BEGIN");
       await applyLocalTimeouts(client);
-      const postgres = await loadSystem(client);
-      const tableCounts = await countTables(client);
-      const payloads = await client.query<{ payload: unknown }>(
-        "SELECT payload FROM site_databases ORDER BY database_name",
+      const postgres = await loadNormalizedSystem(client);
+      const tableCounts = await countTables(client, PARITY_TABLES);
+      const payloads = await client.query<{ database_name: string; payload: unknown }>(
+        "SELECT database_name, payload FROM site_databases ORDER BY database_name",
+      );
+      const passwordRows = await client.query<{ email: string; password_hash: string }>(
+        "SELECT email, password_hash FROM users ORDER BY email",
       );
       await client.query("COMMIT");
 
       const expected = InventorySystemSchema.parse(structuredClone(source.system));
       const sourceEmails = new Set(expected.users.map((user) => user.email));
-      if (!demoUsersDisabled()) {
-        await ensureDemoUsers(expected);
-        const demoEmails = new Set(DEMO_ACCOUNTS.map((account) => account.email));
-        expected.users = expected.users.map((user) => {
-          if (sourceEmails.has(user.email) || !demoEmails.has(user.email)) return user;
-          return postgres.users.find((entry) => entry.email === user.email) ?? user;
-        });
+      const demoEmails = new Set(DEMO_ACCOUNTS.map((account) => account.email));
+      const seededDemoUsers = postgres.users
+        .filter((user) => demoEmails.has(user.email) && !sourceEmails.has(user.email))
+        .map((user) => user.email)
+        .sort();
+      if (seededDemoUsers.length > 0) {
+        notes.push(`Seeded demo users present in Postgres: ${seededDemoUsers.join(", ")}`);
       }
+
+      const comparablePostgres: InventorySystem = {
+        ...postgres,
+        users: postgres.users.filter(
+          (user) => sourceEmails.has(user.email) || !demoEmails.has(user.email) || demoUsersDisabled(),
+        ),
+      };
+      if (demoUsersDisabled()) {
+        comparablePostgres.users = postgres.users;
+      } else {
+        comparablePostgres.users = postgres.users.filter((user) => sourceEmails.has(user.email));
+      }
+
       const sourceCounts = entityCounts(expected);
-      const postgresCounts = entityCounts(postgres);
+      const postgresCounts = entityCounts(comparablePostgres);
       for (const key of ENTITY_KEYS) {
         if (sourceCounts[key] !== postgresCounts[key]) {
           diffs.push({
@@ -202,36 +249,84 @@ export async function verifyParity(options: {
       }
 
       const sourceHash = canonicalSystemHash(expected);
-      const postgresHash = canonicalSystemHash(postgres);
+      const postgresHash = canonicalSystemHash(comparablePostgres);
       if (sourceHash !== postgresHash) {
         diffs.push({
           path: "canonicalHash",
-          message: "Canonical snapshot hash does not match Postgres state.",
+          message: "Canonical snapshot hash does not match normalized Postgres tables.",
         });
       }
 
-      let jsonbParity = true;
-      for (const row of payloads.rows) {
-        const document = parseSiteDatabase(row.payload);
-        const items = postgres.inventoryItems.filter((item) =>
-          document.inventoryItems.some((entry) => entry.id === item.id),
-        );
-        if (items.length !== document.inventoryItems.length) {
-          jsonbParity = false;
+      const sourceDigests = passwordDigests(expected);
+      for (const row of passwordRows.rows) {
+        if (!sourceEmails.has(row.email)) continue;
+        const expectedDigest = sourceDigests.get(row.email);
+        if (!expectedDigest || expectedDigest !== sha256Text(row.password_hash)) {
           diffs.push({
-            path: `site_databases.${document.databaseName}`,
-            message: "JSONB inventory item count does not match normalized inventory_items.",
+            path: `users.${row.email}.passwordHash`,
+            message: "Password hash digest does not match the source snapshot.",
           });
-        }
-        const missingDivision = document.transactions.filter((txn) => !txn.division);
-        if (missingDivision.length > 0) {
-          notes.push(
-            `${document.databaseName} has ${missingDivision.length} transactions without an explicit division; mapper defaults apply.`,
-          );
         }
       }
 
+      let jsonbParity = true;
+      const partitioned = partitionSiteDatabases(comparablePostgres);
+      for (const row of payloads.rows) {
+        const document = parseSiteDatabase(row.payload);
+        const normalized = partitioned.find((entry) => entry.databaseName === document.databaseName);
+        if (!normalized) {
+          jsonbParity = false;
+          diffs.push({
+            path: `site_databases.${document.databaseName}`,
+            message: "JSONB site payload has no matching normalized site partition.",
+          });
+          continue;
+        }
+        const left = JSON.stringify(normalizeValue(canonicalizeSiteDocument(document)));
+        const right = JSON.stringify(normalizeValue(canonicalizeSiteDocument(normalized)));
+        if (left !== right) {
+          jsonbParity = false;
+          diffs.push({
+            path: `site_databases.${document.databaseName}`,
+            message: "JSONB site payload does not match normalized table values.",
+          });
+        }
+      }
+
+      if (tableCounts.divisions !== 2) {
+        diffs.push({
+          path: "divisions",
+          message: `Expected 2 division rows, found ${tableCounts.divisions ?? 0}.`,
+        });
+      }
+      if ((tableCounts.schema_migrations ?? 0) < 21) {
+        diffs.push({
+          path: "schema_migrations",
+          message: "schema_migrations is missing applied Saltbox migrations.",
+        });
+      }
+
       let binaryParity = true;
+      if (sourceValidation.binaries.length > 0) {
+        try {
+          const stored = await storageBinaryManifest(comparablePostgres);
+          const left = sourceValidation.binaries.map(binaryKey).sort();
+          const right = stored.map(binaryKey).sort();
+          if (JSON.stringify(left) !== JSON.stringify(right)) {
+            binaryParity = false;
+            diffs.push({
+              path: "binaries",
+              message: "Binary SHA-256 manifests differ between the snapshot and active storage.",
+            });
+          }
+        } catch (error) {
+          binaryParity = false;
+          diffs.push({
+            path: "binaries",
+            message: error instanceof Error ? error.message : "Binary storage could not be read.",
+          });
+        }
+      }
       if (options.compareDir) {
         const exported = await validateSnapshot(options.compareDir);
         const left = sourceValidation.binaries.map(binaryKey).sort();
@@ -239,7 +334,7 @@ export async function verifyParity(options: {
         if (JSON.stringify(left) !== JSON.stringify(right)) {
           binaryParity = false;
           diffs.push({
-            path: "binaries",
+            path: "binaries.export",
             message: "Binary SHA-256 manifests differ between source and exported snapshots.",
           });
         }
@@ -255,6 +350,7 @@ export async function verifyParity(options: {
         postgresHash,
         jsonbParity,
         binaryParity,
+        seededDemoUsers,
         notes,
       };
     } catch (error) {

@@ -83,5 +83,7 @@ async function walk(current: string, root: string, found: BinaryObject[]): Promi
 }
 
 export function defaultLocalDataRoot(): string {
+  const override = process.env.SALTBOX_JSON_DATA_DIR?.trim();
+  if (override) return override;
   return path.join(process.cwd(), "data");
 }

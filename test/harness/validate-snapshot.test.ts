@@ -155,6 +155,58 @@ describe("harness snapshot validator", () => {
     });
   });
 
+  it("fails closed when site database files exist without manifest.json", async () => {
+    await withTempDir(async (directory) => {
+      await writePartitionedFixture(directory);
+      await rm(path.join(directory, "site-databases", "manifest.json"));
+      const result = await validateSnapshot(directory);
+      expect(result.ok).to.equal(false);
+      expect(result.issues.some((issue) => /manifest\.json is missing/.test(issue.message))).to.equal(
+        true,
+      );
+    });
+  });
+
+  it("fails when manifest.json is missing a catalog site", async () => {
+    await withTempDir(async (directory) => {
+      await writePartitionedFixture(directory);
+      const manifestPath = path.join(directory, "site-databases", "manifest.json");
+      const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
+        databases: unknown[];
+      };
+      manifest.databases = manifest.databases.slice(1);
+      await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+      const result = await validateSnapshot(directory);
+      expect(result.ok).to.equal(false);
+      expect(result.issues.some((issue) => /1:1 parity/.test(issue.message))).to.equal(true);
+    });
+  });
+
+  it("rejects a 121-emoji inventory description and NUL bytes", async () => {
+    await withTempDir(async (directory) => {
+      const system = await writeLegacyFixture(directory);
+      system.inventoryItems[0]!.description = "😀".repeat(121);
+      await writeFile(
+        path.join(directory, "inventory.json"),
+        `${JSON.stringify(system, null, 2)}\n`,
+        "utf8",
+      );
+      const emoji = await validateSnapshot(directory);
+      expect(emoji.ok).to.equal(false);
+      expect(emoji.issues.some((issue) => issue.code === "utf16-bound")).to.equal(true);
+
+      system.inventoryItems[0]!.description = "bad\u0000value";
+      await writeFile(
+        path.join(directory, "inventory.json"),
+        `${JSON.stringify(system, null, 2)}\n`,
+        "utf8",
+      );
+      const nul = await validateSnapshot(directory);
+      expect(nul.ok).to.equal(false);
+      expect(nul.issues.some((issue) => issue.code === "nul-byte")).to.equal(true);
+    });
+  });
+
   it("never mutates source snapshot files", async () => {
     await withTempDir(async (directory) => {
       await writeLegacyFixture(directory);

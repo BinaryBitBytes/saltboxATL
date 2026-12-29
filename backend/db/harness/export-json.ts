@@ -9,6 +9,8 @@ import {
 } from "@/backend/server/db";
 import { loadSystem } from "@/backend/server/pg-store";
 import { writePartition } from "@/backend/server/site-files";
+import { exportStorageBinaries } from "@/backend/db/harness/binaries";
+import { createBinaryStorageAdapter } from "@/backend/server/storage";
 import { canonicalNowIso } from "@/lib/datetime";
 import { argValue, fail, hasFlag, positionalArg, printJson } from "@/backend/db/harness/cli";
 
@@ -58,6 +60,7 @@ export async function exportPostgresToJson(
   }
   const previousJson = process.env.SALTBOX_JSON_DATA_DIR;
   const previousSites = process.env.SALTBOX_SITE_DATABASE_DIR;
+  const storage = createBinaryStorageAdapter();
   process.env.SALTBOX_JSON_DATA_DIR = resolved;
   process.env.SALTBOX_SITE_DATABASE_DIR = path.join(resolved, "site-databases");
   const pool = createPool(url);
@@ -70,6 +73,7 @@ export async function exportPostgresToJson(
       const system = await loadSystem(client);
       await client.query("COMMIT");
       await writePartition(system);
+      await exportStorageBinaries(resolved, system, storage);
       return {
         ok: true,
         outDir: resolved,

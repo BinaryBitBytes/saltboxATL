@@ -132,15 +132,23 @@ export class S3CompatibleStorageAdapter implements BinaryStorageAdapter {
 
   async list(prefix = ""): Promise<BinaryObject[]> {
     const endpoint = this.config.endpoint.replace(/\/+$/, "");
-    const url = new URL(`${endpoint}/${this.config.bucket}`);
-    url.searchParams.set("list-type", "2");
-    if (prefix) url.searchParams.set("prefix", prefix);
-    const response = await this.signedFetch("GET", url);
-    if (!response.ok) {
-      throw new Error(`Object storage list failed (${response.status}).`);
-    }
-    const xml = await response.text();
-    const keys = [...xml.matchAll(/<Key>([^<]+)<\/Key>/g)].map((match) => match[1] ?? "");
+    const keys: string[] = [];
+    let continuation: string | undefined;
+    do {
+      const url = new URL(`${endpoint}/${this.config.bucket}`);
+      url.searchParams.set("list-type", "2");
+      if (prefix) url.searchParams.set("prefix", prefix);
+      if (continuation) url.searchParams.set("continuation-token", continuation);
+      const response = await this.signedFetch("GET", url);
+      if (!response.ok) {
+        throw new Error(`Object storage list failed (${response.status}).`);
+      }
+      const xml = await response.text();
+      keys.push(...[...xml.matchAll(/<Key>([^<]+)<\/Key>/g)].map((match) => match[1] ?? ""));
+      const truncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
+      const next = xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/);
+      continuation = truncated ? next?.[1] : undefined;
+    } while (continuation);
     const objects: BinaryObject[] = [];
     for (const key of keys) {
       if (!key) continue;
@@ -151,7 +159,18 @@ export class S3CompatibleStorageAdapter implements BinaryStorageAdapter {
   }
 }
 
+function saltboxObjectStorageTouched(): boolean {
+  return [
+    "SALTBOX_OBJECT_STORAGE_BUCKET",
+    "SALTBOX_OBJECT_STORAGE_ENDPOINT",
+    "SALTBOX_OBJECT_STORAGE_REGION",
+    "SALTBOX_OBJECT_STORAGE_ACCESS_KEY_ID",
+    "SALTBOX_OBJECT_STORAGE_SECRET_ACCESS_KEY",
+  ].some((name) => Boolean(process.env[name]?.trim()));
+}
+
 export function readS3StorageConfig(): S3StorageConfig | null {
+  if (!saltboxObjectStorageTouched()) return null;
   const bucket = process.env.SALTBOX_OBJECT_STORAGE_BUCKET?.trim();
   const endpoint =
     process.env.SALTBOX_OBJECT_STORAGE_ENDPOINT?.trim() ||
@@ -166,8 +185,6 @@ export function readS3StorageConfig(): S3StorageConfig | null {
     process.env.SALTBOX_OBJECT_STORAGE_REGION?.trim() ||
     process.env.AWS_REGION?.trim() ||
     "us-east-2";
-  const present = [bucket, endpoint, accessKeyId, secretAccessKey].filter(Boolean);
-  if (present.length === 0) return null;
   if (!bucket || !endpoint || !accessKeyId || !secretAccessKey) {
     throw new Error(
       "Object storage is partially configured. Set SALTBOX_OBJECT_STORAGE_BUCKET, endpoint, access key, and secret together, or leave all of them unset.",

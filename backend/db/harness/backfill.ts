@@ -15,6 +15,7 @@ import { argValue, fail, hasFlag, printJson } from "@/backend/db/harness/cli";
 import { loadSnapshotReadOnly } from "@/backend/db/harness/snapshot";
 import { INVENTORY_TABLES } from "@/backend/db/harness/tables";
 import { validateSnapshot } from "@/backend/db/harness/validate-snapshot";
+import { syncSnapshotBinaries } from "@/backend/db/harness/binaries";
 
 export type BackfillSummary = {
   ok: boolean;
@@ -68,9 +69,12 @@ export async function targetIsEmpty(client: PoolClient): Promise<boolean> {
   return true;
 }
 
-export async function countTables(client: PoolClient): Promise<Record<string, number>> {
+export async function countTables(
+  client: PoolClient,
+  tables: readonly string[] = INVENTORY_TABLES,
+): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
-  for (const table of INVENTORY_TABLES) {
+  for (const table of tables) {
     const result = await client.query<{ n: number }>(
       `SELECT count(*)::int AS n FROM ${table}`,
     );
@@ -131,6 +135,7 @@ export async function backfillFromSnapshot(options: {
         };
       }
       await saveSystem(client, InventorySystemSchema.parse(system));
+      await syncSnapshotBinaries(options.dataDir, system);
       const roundTrip = await loadSystem(client);
       if (roundTrip.users.length !== system.users.length) {
         throw new Error("Backfill round-trip user count mismatch.");
