@@ -1,0 +1,167 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "mocha";
+import { expect } from "chai";
+import { validateSnapshot } from "@/backend/db/harness/validate-snapshot";
+import { hashDirectory } from "@/backend/db/harness/snapshot";
+import {
+  FIXTURE_PDF_ID,
+  LEADING_SKU,
+  LEADING_UPC,
+  writeLegacyFixture,
+  writePartitionedFixture,
+} from "@/test/harness/fixture";
+
+async function withTempDir(run: (directory: string) => Promise<void>) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "saltbox-harness-"));
+  try {
+    await run(directory);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+describe("harness snapshot validator", () => {
+  it("accepts a valid legacy inventory.json snapshot", async () => {
+    await withTempDir(async (directory) => {
+      await writeLegacyFixture(directory);
+      const result = await validateSnapshot(directory);
+      expect(result.ok, result.issues.map((issue) => issue.message).join("; ")).to.equal(true);
+      expect(result.layout).to.equal("legacy");
+      expect(result.binaries.length).to.be.greaterThan(1);
+    });
+  });
+
+  it("accepts a valid partitioned site-database snapshot", async () => {
+    await withTempDir(async (directory) => {
+      await writePartitionedFixture(directory);
+      const result = await validateSnapshot(directory);
+      expect(result.ok, result.issues.map((issue) => issue.message).join("; ")).to.equal(true);
+      expect(result.layout).to.equal("partitioned");
+    });
+  });
+
+  it("accepts legacy minute-only UTC timestamps and canonical second timestamps", async () => {
+    await withTempDir(async (directory) => {
+      const system = await writeLegacyFixture(directory);
+      system.transactions[0]!.occurredAt = "2026-01-02T03:04Z";
+      system.purchaseDocuments[0]!.createdAt = "2026-01-02T03:04:05Z";
+      await writeFile(
+        path.join(directory, "inventory.json"),
+        `${JSON.stringify(system, null, 2)}\n`,
+        "utf8",
+      );
+      const result = await validateSnapshot(directory);
+      expect(result.ok, result.issues.map((issue) => issue.message).join("; ")).to.equal(true);
+    });
+  });
+
+  it("rejects invalid timestamps", async () => {
+    await withTempDir(async (directory) => {
+      const system = await writeLegacyFixture(directory);
+      system.transactions[0]!.occurredAt = "2026-01-02 03:04:05";
+      await writeFile(
+        path.join(directory, "inventory.json"),
+        `${JSON.stringify(system, null, 2)}\n`,
+        "utf8",
+      );
+      try {
+        const result = await validateSnapshot(directory);
+        expect(result.ok).to.equal(false);
+      } catch (error) {
+        expect(error).to.be.instanceOf(Error);
+      }
+    });
+  });
+
+  it("rejects UTF-16 boundary violations", async () => {
+    await withTempDir(async (directory) => {
+      const system = await writeLegacyFixture(directory);
+      system.users[0]!.name = "A".repeat(81);
+      await writeFile(
+        path.join(directory, "inventory.json"),
+        `${JSON.stringify(system, null, 2)}\n`,
+        "utf8",
+      );
+      try {
+        const result = await validateSnapshot(directory);
+        expect(result.ok).to.equal(false);
+      } catch (error) {
+        expect(error).to.be.instanceOf(Error);
+      }
+    });
+  });
+
+  it("preserves leading-zero SKU and UPC values", async () => {
+    await withTempDir(async (directory) => {
+      await writeLegacyFixture(directory);
+      const raw = JSON.parse(await readFile(path.join(directory, "inventory.json"), "utf8")) as {
+        inventoryItems: Array<{ sku: string; upc?: string }>;
+      };
+      expect(raw.inventoryItems.some((item) => item.sku === LEADING_SKU)).to.equal(true);
+      expect(raw.inventoryItems.some((item) => item.upc === LEADING_UPC)).to.equal(true);
+      const result = await validateSnapshot(directory);
+      expect(result.ok, result.issues.map((issue) => issue.message).join("; ")).to.equal(true);
+      expect(result.issues.some((issue) => issue.code === "leading-zero")).to.equal(false);
+    });
+  });
+
+  it("flags duplicate unique keys", async () => {
+    await withTempDir(async (directory) => {
+      const system = await writeLegacyFixture(directory);
+      system.users.push({ ...system.users[0]!, id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa9" });
+      await writeFile(
+        path.join(directory, "inventory.json"),
+        `${JSON.stringify(system, null, 2)}\n`,
+        "utf8",
+      );
+      const result = await validateSnapshot(directory);
+      expect(result.ok).to.equal(false);
+      expect(result.issues.some((issue) => issue.code === "duplicate-key")).to.equal(true);
+    });
+  });
+
+  it("flags missing or corrupt binary files", async () => {
+    await withTempDir(async (directory) => {
+      await writeLegacyFixture(directory);
+      await rm(path.join(directory, "purchase-documents", `${FIXTURE_PDF_ID}.pdf`));
+      const result = await validateSnapshot(directory);
+      expect(result.ok).to.equal(false);
+      expect(result.issues.some((issue) => issue.code === "binary-missing")).to.equal(true);
+    });
+  });
+
+  it("flags unassignable-site records instead of dropping them", async () => {
+    await withTempDir(async (directory) => {
+      const system = await writeLegacyFixture(directory);
+      system.sites = [];
+      system.buildings = [];
+      system.zones = [];
+      system.aisles = [];
+      system.bays = [];
+      for (const location of system.locations) {
+        delete location.siteId;
+        location.bayId = null;
+      }
+      await writeFile(
+        path.join(directory, "inventory.json"),
+        `${JSON.stringify(system, null, 2)}\n`,
+        "utf8",
+      );
+      const result = await validateSnapshot(directory);
+      expect(result.ok).to.equal(false);
+      expect(result.issues.some((issue) => issue.code === "unassignable-site")).to.equal(true);
+    });
+  });
+
+  it("never mutates source snapshot files", async () => {
+    await withTempDir(async (directory) => {
+      await writeLegacyFixture(directory);
+      const before = await hashDirectory(directory);
+      await validateSnapshot(directory);
+      const after = await hashDirectory(directory);
+      expect(after).to.equal(before);
+    });
+  });
+});

@@ -53,7 +53,7 @@ Set `SESSION_SECRET` in production. If it is missing, the app writes a generated
 
 ## PostgreSQL
 
-Warehouse data (rooms, locations, on-hand items, orders, stock log, users, and photo metadata) is stored in PostgreSQL when `DATABASE_URL` is set. Photo image files stay under `data/photos/`.
+Warehouse data (rooms, locations, on-hand items, orders, stock log, users, and photo metadata) is stored in PostgreSQL when `DATABASE_URL` is set. Photo image files stay under `data/photos/` unless object storage is configured.
 
 ```bash
 docker compose up -d postgres
@@ -62,9 +62,22 @@ npm run db:migrate
 npm run dev
 ```
 
-Without `DATABASE_URL`, the app keeps using `data/inventory.json`. The first PostgreSQL boot imports that JSON file if it exists, otherwise it seeds demo rooms, bins, and accounts.
+Use the pooled Neon URL for `DATABASE_URL` and the direct URL for `DATABASE_URL_UNPOOLED`. `npm run db:migrate` prefers the unpooled URL. Without `DATABASE_URL`, the app keeps using `data/inventory.json`. The first PostgreSQL boot imports that JSON file if it exists, otherwise it seeds demo rooms, bins, and accounts. Demo accounts stay active unless `SALTBOX_DISABLE_DEMO_USERS=true`.
 
-Check storage with `GET /api/health`.
+Set `SALTBOX_REQUIRE_POSTGRES=true` in production so a missing or unreachable database fails closed. Leave it unset for local JSON mode, `npm run build`, and `next start` without Postgres.
+
+Check storage with `GET /api/health`. JSON mode returns HTTP 200. A configured database returns HTTP 200 when `SELECT 1` succeeds and HTTP 503 when Postgres is unreachable.
+
+Cloud cutover helpers:
+
+```bash
+npm run harness:validate -- --data-dir ./data
+npm run harness:check
+npm run harness:backfill -- --data-dir ./data --dry-run
+npm run harness:backfill -- --data-dir ./data
+npm run harness:verify -- --data-dir ./data
+npm run harness:export -- --out-dir ./data
+```
 
 ## Inventory spreadsheets
 

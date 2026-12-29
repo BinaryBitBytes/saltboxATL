@@ -10,7 +10,12 @@
     "lint": "eslint",
     "test": "mocha --import=tsx",
     "db:up": "docker compose up -d postgres",
-    "db:migrate": "tsx backend/db/migrate.ts"
+    "db:migrate": "tsx backend/db/migrate.ts",
+    "harness:check": "tsx backend/db/harness/check-connectivity.ts",
+    "harness:validate": "tsx backend/db/harness/validate-snapshot.ts",
+    "harness:backfill": "tsx backend/db/harness/backfill.ts",
+    "harness:verify": "tsx backend/db/harness/verify-parity.ts",
+    "harness:export": "tsx backend/db/harness/export-json.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.7.0",

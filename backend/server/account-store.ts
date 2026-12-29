@@ -1,4 +1,4 @@
-import { usesPostgres } from "@/backend/server/db";
+import { assertStorageConfigured, usesPostgres } from "@/backend/server/db";
 import { readAccountRecords } from "@/backend/server/pg-store";
 import { readAccountCatalog } from "@/backend/server/site-files";
 import type { InventorySystem } from "@/lib/inventory-schema";
@@ -19,5 +19,6 @@ export async function readAccountsFrom(
 }
 
 export async function readAccounts(): Promise<InventorySystem> {
+  assertStorageConfigured();
   return readAccountsFrom(usesPostgres(), readAccountRecords, readAccountCatalog);
 }

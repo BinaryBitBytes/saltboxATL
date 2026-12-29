@@ -28,3 +28,8 @@ export function isMinutePrecisionIsoDateTime(value: string): boolean {
 export function isCanonicalSecondIso(value: string): boolean {
   return CANONICAL_SECOND_ISO.test(value);
 }
+
+/** Second-precision UTC timestamp with a trailing Z, no fractional seconds. */
+export function canonicalNowIso(date = new Date()): string {
+  return date.toISOString().replace(/\.\d{3}Z$/, "Z");
+}

@@ -1,10 +1,10 @@
 import "server-only";
 
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { UuidSchema, type PhotoMimeType } from "@/lib/inventory-schema";
 import { extensionForMime } from "@/lib/photos/image";
 import { ValidationError } from "@/lib/validation/errors";
+import { getBinaryStorage, photoObjectKey } from "@/backend/server/storage";
 
 const PHOTO_DIR = path.join(process.cwd(), "data", "photos");
 
@@ -25,8 +25,10 @@ export async function writePhotoFile(
   mimeType: PhotoMimeType,
   bytes: Uint8Array,
 ): Promise<void> {
-  await mkdir(PHOTO_DIR, { recursive: true });
-  await writeFile(photoDiskPath(id, mimeType), bytes);
+  await getBinaryStorage().put(
+    photoObjectKey(safePhotoId(id), extensionForMime(mimeType)),
+    bytes,
+  );
 }
 
 export async function readPhotoFile(
@@ -34,7 +36,9 @@ export async function readPhotoFile(
   mimeType: PhotoMimeType,
 ): Promise<Uint8Array> {
   try {
-    return await readFile(photoDiskPath(id, mimeType));
+    return await getBinaryStorage().get(
+      photoObjectKey(safePhotoId(id), extensionForMime(mimeType)),
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       throw new ValidationError("Photo file is missing.", 404);
@@ -47,12 +51,7 @@ export async function deletePhotoFile(
   id: string,
   mimeType: PhotoMimeType,
 ): Promise<void> {
-  try {
-    await unlink(photoDiskPath(id, mimeType));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return;
-    }
-    throw error;
-  }
+  await getBinaryStorage().delete(
+    photoObjectKey(safePhotoId(id), extensionForMime(mimeType)),
+  );
 }

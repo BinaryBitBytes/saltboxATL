@@ -1,0 +1,77 @@
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  applyLocalTimeouts,
+  createPool,
+  ensureDatabase,
+  unpooledDatabaseUrl,
+} from "@/backend/server/db";
+import { loadSystem } from "@/backend/server/pg-store";
+import { writePartition } from "@/backend/server/site-files";
+import { canonicalNowIso } from "@/lib/datetime";
+import { argValue, fail, printJson } from "@/backend/db/harness/cli";
+
+export async function exportPostgresToJson(outDir: string): Promise<{
+  ok: boolean;
+  outDir: string;
+  exportedAt: string;
+  users: number;
+  sites: number;
+}> {
+  const url = unpooledDatabaseUrl();
+  if (!url) {
+    throw new Error("DATABASE_URL_UNPOOLED or DATABASE_URL is required for export.");
+  }
+  const previousJson = process.env.SALTBOX_JSON_DATA_DIR;
+  const previousSites = process.env.SALTBOX_SITE_DATABASE_DIR;
+  process.env.SALTBOX_JSON_DATA_DIR = outDir;
+  process.env.SALTBOX_SITE_DATABASE_DIR = path.join(outDir, "site-databases");
+  const pool = createPool(url);
+  try {
+    await ensureDatabase(pool);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await applyLocalTimeouts(client);
+      const system = await loadSystem(client);
+      await client.query("COMMIT");
+      await writePartition(system);
+      return {
+        ok: true,
+        outDir,
+        exportedAt: canonicalNowIso(),
+        users: system.users.length,
+        sites: system.sites?.length ?? 0,
+      };
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  } finally {
+    await pool.end();
+    if (previousJson === undefined) delete process.env.SALTBOX_JSON_DATA_DIR;
+    else process.env.SALTBOX_JSON_DATA_DIR = previousJson;
+    if (previousSites === undefined) delete process.env.SALTBOX_SITE_DATABASE_DIR;
+    else process.env.SALTBOX_SITE_DATABASE_DIR = previousSites;
+  }
+}
+
+async function main() {
+  const outDir =
+    argValue("--out-dir") ||
+    process.env.SALTBOX_JSON_DATA_DIR?.trim() ||
+    path.join(process.cwd(), "data");
+  try {
+    const summary = await exportPostgresToJson(outDir);
+    printJson(summary);
+    process.exit(summary.ok ? 0 : 1);
+  } catch (error) {
+    fail(error instanceof Error ? error.message : "JSON export failed.");
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void main();
+}
