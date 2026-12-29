@@ -280,7 +280,9 @@ export async function verifyParity(options: {
 
       let jsonbParity = true;
       const partitioned = partitionSiteDatabases(comparablePostgres);
-      const expectedSiteNames = new Set(partitioned.map((entry) => entry.databaseName));
+      const expectedSiteNames = new Set(
+        partitionSiteDatabases(expected).map((entry) => entry.databaseName),
+      );
       const payloadNames = new Set(payloads.rows.map((row) => row.database_name));
       for (const name of expectedSiteNames) {
         if (!payloadNames.has(name)) {

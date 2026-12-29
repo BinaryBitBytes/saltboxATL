@@ -7,6 +7,7 @@ import { validateSnapshot } from "@/backend/db/harness/validate-snapshot";
 import { hashDirectory } from "@/backend/db/harness/snapshot";
 import {
   FIXTURE_PDF_ID,
+  jpegBytes,
   LEADING_SKU,
   LEADING_UPC,
   writeLegacyFixture,
@@ -210,6 +211,50 @@ describe("harness snapshot validator", () => {
   it("accepts a valid adjustment/damage photo owned by an adjustment reference", async () => {
     await withTempDir(async (directory) => {
       await writeLegacyFixture(directory);
+      const result = await validateSnapshot(directory);
+      expect(result.ok, result.issues.map((issue) => issue.message).join("; ")).to.equal(true);
+    });
+  });
+
+  it("accepts an existing photo on a cancelled receiving order", async () => {
+    await withTempDir(async (directory) => {
+      const system = await writeLegacyFixture(directory);
+      const orderId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa10";
+      const photoId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa11";
+      system.receivingOrders.push({
+        id: orderId,
+        division: "hyperscale",
+        poNumber: "PO-CANCELLED",
+        receivedAt: "2026-01-02T03:04:05Z",
+        vendor: "Harness Vendor",
+        orderNumber: "RCV-CANCELLED",
+        carrierInbound: "Harness",
+        receiverName: "Harness Receiver",
+        loadPalletCount: 0,
+        status: "cancelled",
+        backorderLines: [],
+        isPartialed: false,
+        workingPalletId: null,
+        pallets: [],
+        notes: "",
+      });
+      system.photos.push({
+        id: photoId,
+        ownerType: "receiving-order",
+        ownerId: orderId,
+        documentKind: "freight-proof",
+        originalName: "cancelled.jpg",
+        mimeType: "image/jpeg",
+        size: jpegBytes().byteLength,
+        caption: "",
+        createdAt: "2026-01-02T03:04:05Z",
+      });
+      await writeFile(
+        path.join(directory, "inventory.json"),
+        `${JSON.stringify(system, null, 2)}\n`,
+        "utf8",
+      );
+      await writeFile(path.join(directory, "photos", `${photoId}.jpg`), jpegBytes());
       const result = await validateSnapshot(directory);
       expect(result.ok, result.issues.map((issue) => issue.message).join("; ")).to.equal(true);
     });

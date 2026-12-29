@@ -235,6 +235,63 @@ async function resetToFreshlyMigrated(): Promise<void> {
     }
   });
 
+  it("fails jsonbParity when Postgres has an extra site and matching site_databases row", async () => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), "saltbox-live-extra-site-"));
+    try {
+      await writeLegacyFixture(dataDir);
+      await truncateInventory();
+      await backfillFromSnapshot({ dataDir, dryRun: false });
+      const url = unpooledDatabaseUrl();
+      const pool = createPool(url!);
+      const extraSiteId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa77";
+      const extraName = "saltbox_hyperscale_zulu";
+      try {
+        await pool.query(
+          `INSERT INTO sites (id, division, codename, state, city, name, database_name)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [extraSiteId, "hyperscale", "ZULU", "GA", "Atlanta", "Zulu Extra", extraName],
+        );
+        await pool.query(
+          `INSERT INTO site_databases (database_name, site_id, division, payload)
+           VALUES ($1, $2, $3, $4::jsonb)`,
+          [
+            extraName,
+            extraSiteId,
+            "hyperscale",
+            JSON.stringify({
+              databaseName: extraName,
+              siteId: extraSiteId,
+              division: "hyperscale",
+              rooms: [],
+              locations: [],
+              buildings: [],
+              zones: [],
+              aisles: [],
+              bays: [],
+              trailers: [],
+              licensePlates: [],
+              containers: [],
+              inventoryItems: [],
+              transactions: [],
+            }),
+          ],
+        );
+        const report = await verifyParity({ dataDir });
+        expect(report.ok).to.equal(false);
+        expect(report.jsonbParity).to.equal(false);
+        expect(report.diffs.some((diff) => diff.path === `site_databases.${extraName}`)).to.equal(
+          true,
+        );
+      } finally {
+        await pool.query("DELETE FROM site_databases WHERE database_name = $1", [extraName]);
+        await pool.query("DELETE FROM sites WHERE id = $1", [extraSiteId]);
+        await pool.end();
+      }
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("fails verify when a site_databases row is missing", async () => {
     const dataDir = await mkdtemp(path.join(os.tmpdir(), "saltbox-live-site-"));
     try {

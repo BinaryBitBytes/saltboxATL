@@ -10,7 +10,6 @@ import { utf16Length } from "@/lib/validation/utf16";
 import { extensionForMime, sniffImageMime } from "@/lib/photos/image";
 import { isPdf } from "@/lib/documents/pdf-text";
 import { locationSiteId, primarySiteId } from "@/lib/sites/database";
-import { resolvePhotoOwner } from "@/lib/photos/owner";
 import { divisionOf } from "@/lib/divisions";
 import { sha256Hex } from "@/backend/server/storage/types";
 import { argValue, fail, printJson } from "@/backend/db/harness/cli";
@@ -42,6 +41,22 @@ export type SnapshotValidation = {
 
 function issue(code: string, message: string): SnapshotIssue {
   return { code, message };
+}
+
+function historicalPhotoOwnerExists(
+  system: InventorySystem,
+  ownerType: InventorySystem["photos"][number]["ownerType"],
+  ownerId: string,
+): boolean {
+  if (ownerType === "receiving-order") {
+    return system.receivingOrders.some((order) => order.id === ownerId);
+  }
+  if (ownerType === "shipping-order") {
+    return system.shippingOrders.some((order) => order.id === ownerId);
+  }
+  return system.transactions.some(
+    (entry) => entry.referenceType === "adjustment" && entry.referenceId === ownerId,
+  );
 }
 
 function collectDuplicates(values: string[], label: string, issues: SnapshotIssue[]): void {
@@ -217,9 +232,10 @@ function checkIntegrity(
   }
 
   for (const photo of system.photos) {
-    const owner = resolvePhotoOwner(system, photo.ownerType, photo.ownerId);
-    if (!owner.ok) {
-      issues.push(issue("fk", `Photo ${photo.id}: ${owner.error}`));
+    if (!historicalPhotoOwnerExists(system, photo.ownerType, photo.ownerId)) {
+      issues.push(
+        issue("fk", `Photo ${photo.id} references missing owner ${photo.ownerId}.`),
+      );
     }
   }
 
