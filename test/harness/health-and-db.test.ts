@@ -64,15 +64,18 @@ describe("database health and fail-closed guards", () => {
     expect(result.body.status).to.equal("degraded");
     expect(result.body.storage).to.equal("postgres");
     expect(result.body.database).to.equal("disconnected");
-    expect(result.body.error).to.be.a("string");
+    expect(result.body.error).to.equal("PostgreSQL is unreachable.");
+    expect(result.body.error).to.not.match(/127\.0\.0\.1|saltbox|ECONNREFUSED/i);
     const response = await GET();
     expect(response.status).to.equal(503);
+    const body = (await response.json()) as { error?: string };
+    expect(body.error).to.equal("PostgreSQL is unreachable.");
   });
 
   it("treats an encrypted client socket as TLS even when the backend proxy hides pg_stat_ssl", () => {
     expect(
       socketTlsActive({
-        connection: { stream: { encrypted: true } },
+        connection: { stream: { encrypted: true, getProtocol: () => "TLSv1.3" } },
       } as never),
     ).to.equal(true);
     expect(

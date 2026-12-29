@@ -76,7 +76,7 @@ npm run harness:check
 npm run harness:backfill -- --data-dir ./data --dry-run
 npm run harness:backfill -- --data-dir ./data
 npm run harness:verify -- --data-dir ./data
-npm run harness:export -- --out-dir ./data
+npm run harness:export -- --out ./exported-data
 ```
 
 ## Inventory spreadsheets

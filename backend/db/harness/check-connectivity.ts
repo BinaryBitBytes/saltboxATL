@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 import {
   MIGRATIONS,
-  applyLocalTimeouts,
+  acquireAdvisoryLock,
   createPool,
   databaseUrl,
   inspectDatabaseTls,
@@ -40,7 +40,7 @@ async function checkEndpoint(
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      await applyLocalTimeouts(client);
+      await acquireAdvisoryLock(client, 1396789333);
       const started = Date.now();
       await client.query("SELECT 1 AS ok");
       const latencyMs = Date.now() - started;
@@ -49,7 +49,6 @@ async function checkEndpoint(
         "SHOW server_version_num",
       );
       const tlsActive = await readTlsActive(client);
-      await client.query("SELECT pg_advisory_xact_lock($1)", [1396789333]);
       const applied = await client.query<{ id: string }>(
         "SELECT id FROM schema_migrations ORDER BY id",
       );

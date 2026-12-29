@@ -62,6 +62,9 @@ describe("binary storage adapter", () => {
     resetBinaryStorageForTests();
     expect(objectStorageConfigured()).to.equal(true);
     expect(createBinaryStorageAdapter().kind).to.equal("s3");
+    delete process.env.SALTBOX_OBJECT_STORAGE_SECRET_ACCESS_KEY;
+    resetBinaryStorageForTests();
+    expect(() => createBinaryStorageAdapter()).to.throw(/partially configured/);
     if (previous.bucket === undefined) delete process.env.SALTBOX_OBJECT_STORAGE_BUCKET;
     else process.env.SALTBOX_OBJECT_STORAGE_BUCKET = previous.bucket;
     if (previous.endpoint === undefined) delete process.env.SALTBOX_OBJECT_STORAGE_ENDPOINT;

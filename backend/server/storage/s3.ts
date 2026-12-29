@@ -166,6 +166,12 @@ export function readS3StorageConfig(): S3StorageConfig | null {
     process.env.SALTBOX_OBJECT_STORAGE_REGION?.trim() ||
     process.env.AWS_REGION?.trim() ||
     "us-east-2";
-  if (!bucket || !endpoint || !accessKeyId || !secretAccessKey) return null;
+  const present = [bucket, endpoint, accessKeyId, secretAccessKey].filter(Boolean);
+  if (present.length === 0) return null;
+  if (!bucket || !endpoint || !accessKeyId || !secretAccessKey) {
+    throw new Error(
+      "Object storage is partially configured. Set SALTBOX_OBJECT_STORAGE_BUCKET, endpoint, access key, and secret together, or leave all of them unset.",
+    );
+  }
   return { bucket, endpoint, region, accessKeyId, secretAccessKey };
 }

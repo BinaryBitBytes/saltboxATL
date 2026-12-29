@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import tls from "node:tls";
 import { Pool, type PoolClient, type PoolConfig } from "pg";
 
 export const MIGRATIONS = [
@@ -179,35 +180,67 @@ function migrationSql(file: string): string {
   return fs.readFileSync(path.join(process.cwd(), "backend/db", file), "utf8");
 }
 
+type TlsStream = {
+  encrypted?: boolean;
+  authorized?: boolean;
+  getProtocol?: () => string | null;
+};
+
 type TlsAwareClient = PoolClient & {
   ssl?: boolean;
-  connection?: { stream?: { encrypted?: boolean } };
+  connection?: { stream?: TlsStream };
 };
 
 /**
- * Neon terminates TLS at the proxy, so `pg_stat_ssl` on the backend can be
- * false even when the client socket is encrypted. Treat either signal as TLS.
+ * Neon terminates TLS at the proxy, so `pg_stat_ssl` describes the
+ * pooler-to-Postgres hop and can be false on an encrypted client socket.
+ * Prefer the Node TLS socket state for the client connection.
  */
 export function socketTlsActive(client: PoolClient): boolean {
-  const aware = client as TlsAwareClient;
-  return aware.connection?.stream?.encrypted === true || aware.ssl === true;
+  const stream = (client as TlsAwareClient).connection?.stream;
+  if (!stream) return false;
+  if (stream instanceof tls.TLSSocket) {
+    return stream.encrypted === true && Boolean(stream.getProtocol());
+  }
+  return stream.encrypted === true && (stream.getProtocol == null || Boolean(stream.getProtocol()));
 }
 
 export async function readTlsActive(client: PoolClient): Promise<boolean> {
+  if (socketTlsActive(client)) return true;
   const ssl = await client.query<{ ssl: boolean }>(
     "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
   );
-  return ssl.rows[0]?.ssl === true || socketTlsActive(client);
+  return ssl.rows[0]?.ssl === true;
 }
 
-export async function applyLocalTimeouts(client: PoolClient): Promise<void> {
+export async function applyStatementTimeout(client: PoolClient): Promise<void> {
   const timeouts = poolTimeouts();
   await client.query("SELECT set_config('statement_timeout', $1, true)", [
     String(timeouts.statementTimeoutMs),
   ]);
+}
+
+export async function applyLockTimeout(client: PoolClient): Promise<void> {
+  const timeouts = poolTimeouts();
   await client.query("SELECT set_config('lock_timeout', $1, true)", [
     String(timeouts.lockTimeoutMs),
   ]);
+}
+
+export async function applyLocalTimeouts(client: PoolClient): Promise<void> {
+  await applyStatementTimeout(client);
+  await applyLockTimeout(client);
+}
+
+/** Wait for the advisory lock without inheriting the short row-lock timeout. */
+export async function acquireAdvisoryLock(
+  client: PoolClient,
+  key: number,
+): Promise<void> {
+  await applyStatementTimeout(client);
+  await client.query("SELECT set_config('lock_timeout', '0', true)");
+  await client.query("SELECT pg_advisory_xact_lock($1)", [key]);
+  await applyLockTimeout(client);
 }
 
 export async function ensureDatabase(target?: Pool): Promise<void> {
@@ -217,8 +250,7 @@ export async function ensureDatabase(target?: Pool): Promise<void> {
   const client = await active.connect();
   try {
     await client.query("BEGIN");
-    await applyLocalTimeouts(client);
-    await client.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK_KEY]);
+    await acquireAdvisoryLock(client, MIGRATION_LOCK_KEY);
     await client.query(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         id TEXT PRIMARY KEY,
@@ -253,8 +285,7 @@ export async function withInventoryLock<T>(
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
-    await applyLocalTimeouts(client);
-    await client.query("SELECT pg_advisory_xact_lock($1)", [INVENTORY_LOCK_KEY]);
+    await acquireAdvisoryLock(client, INVENTORY_LOCK_KEY);
     const result = await work(client);
     await client.query("COMMIT");
     return result;

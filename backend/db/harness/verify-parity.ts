@@ -11,6 +11,8 @@ import {
   unpooledDatabaseUrl,
 } from "@/backend/server/db";
 import { loadSystem } from "@/backend/server/pg-store";
+import { demoUsersDisabled, ensureDemoUsers } from "@/backend/server/seed";
+import { DEMO_ACCOUNTS } from "@/lib/auth/demo-accounts";
 import { argValue, fail, printJson } from "@/backend/db/harness/cli";
 import { loadSnapshotReadOnly } from "@/backend/db/harness/snapshot";
 import { countTables } from "@/backend/db/harness/backfill";
@@ -178,7 +180,17 @@ export async function verifyParity(options: {
       );
       await client.query("COMMIT");
 
-      const sourceCounts = entityCounts(source.system);
+      const expected = InventorySystemSchema.parse(structuredClone(source.system));
+      const sourceEmails = new Set(expected.users.map((user) => user.email));
+      if (!demoUsersDisabled()) {
+        await ensureDemoUsers(expected);
+        const demoEmails = new Set(DEMO_ACCOUNTS.map((account) => account.email));
+        expected.users = expected.users.map((user) => {
+          if (sourceEmails.has(user.email) || !demoEmails.has(user.email)) return user;
+          return postgres.users.find((entry) => entry.email === user.email) ?? user;
+        });
+      }
+      const sourceCounts = entityCounts(expected);
       const postgresCounts = entityCounts(postgres);
       for (const key of ENTITY_KEYS) {
         if (sourceCounts[key] !== postgresCounts[key]) {
@@ -189,7 +201,7 @@ export async function verifyParity(options: {
         }
       }
 
-      const sourceHash = canonicalSystemHash(source.system);
+      const sourceHash = canonicalSystemHash(expected);
       const postgresHash = canonicalSystemHash(postgres);
       if (sourceHash !== postgresHash) {
         diffs.push({

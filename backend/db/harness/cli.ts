@@ -8,6 +8,10 @@ export function hasFlag(flag: string, argv = process.argv.slice(2)): boolean {
   return argv.includes(flag);
 }
 
+export function positionalArg(argv = process.argv.slice(2)): string | undefined {
+  return argv.find((value) => !value.startsWith("-"));
+}
+
 export function printJson(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }

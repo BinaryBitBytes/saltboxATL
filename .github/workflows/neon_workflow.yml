@@ -41,9 +41,6 @@ jobs:
 
   create_neon_branch:
     name: Create Neon Branch
-    outputs:
-      db_url: ${{ steps.create-branch.outputs.db_url }}
-      db_url_pooled: ${{ steps.create-branch.outputs.db_url_pooled }}
     needs: setup
     if: |
       github.event.action != 'closed' &&
@@ -75,6 +72,13 @@ jobs:
           DATABASE_URL_UNPOOLED: ${{ steps.create-branch.outputs.db_url }}
       - name: Check cloud database connectivity
         run: npm run harness:check
+        env:
+          DATABASE_URL: ${{ steps.create-branch.outputs.db_url_pooled }}
+          DATABASE_URL_UNPOOLED: ${{ steps.create-branch.outputs.db_url }}
+      - name: Assert database URLs are present
+        run: |
+          test -n "$DATABASE_URL"
+          test -n "$DATABASE_URL_UNPOOLED"
         env:
           DATABASE_URL: ${{ steps.create-branch.outputs.db_url_pooled }}
           DATABASE_URL_UNPOOLED: ${{ steps.create-branch.outputs.db_url }}

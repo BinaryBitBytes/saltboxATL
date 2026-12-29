@@ -37,6 +37,25 @@ async function truncateInventory(): Promise<void> {
   }
 }
 
+async function resetToFreshlyMigrated(): Promise<void> {
+  const url = unpooledDatabaseUrl();
+  if (!url) throw new Error("DATABASE_URL is required.");
+  const pool = createPool(url);
+  try {
+    await ensureDatabase(pool);
+    const tables = INVENTORY_TABLES.filter((table) => table !== "license_plate_ledger");
+    await pool.query(`TRUNCATE ${tables.join(", ")} CASCADE`);
+    await pool.query(`
+      INSERT INTO license_plate_ledger (id, next_ordinal, active_users, reservations)
+      VALUES (1, 0, '[]'::jsonb, '[]'::jsonb)
+      ON CONFLICT (id) DO UPDATE
+      SET next_ordinal = 0, active_users = '[]'::jsonb, reservations = '[]'::jsonb
+    `);
+  } finally {
+    await pool.end();
+  }
+}
+
 (live ? describe : describe.skip)("live cloud database status and harness round-trip", function () {
   this.timeout(60_000);
 
@@ -102,6 +121,43 @@ async function truncateInventory(): Promise<void> {
     expect(body.database).to.equal("connected");
   });
 
+  it("backfills a freshly migrated database that still has the default license plate ledger", async () => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), "saltbox-live-fresh-"));
+    try {
+      await writeLegacyFixture(dataDir);
+      await resetToFreshlyMigrated();
+      const url = unpooledDatabaseUrl();
+      const pool = createPool(url!);
+      try {
+        const ledger = await pool.query<{ n: number; next_ordinal: number }>(
+          "SELECT count(*)::int AS n, min(next_ordinal)::int AS next_ordinal FROM license_plate_ledger",
+        );
+        expect(ledger.rows[0]?.n).to.equal(1);
+        expect(ledger.rows[0]?.next_ordinal).to.equal(0);
+        const migrationsBefore = await pool.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM schema_migrations",
+        );
+        const dryRun = await backfillFromSnapshot({ dataDir, dryRun: true });
+        expect(dryRun.ok).to.equal(true);
+        expect(dryRun.dryRun).to.equal(true);
+        const migrationsAfter = await pool.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM schema_migrations",
+        );
+        expect(migrationsAfter.rows[0]?.n).to.equal(migrationsBefore.rows[0]?.n);
+        const usersAfterDryRun = await pool.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM users",
+        );
+        expect(usersAfterDryRun.rows[0]?.n).to.equal(0);
+      } finally {
+        await pool.end();
+      }
+      const filled = await backfillFromSnapshot({ dataDir, dryRun: false });
+      expect(filled.ok).to.equal(true);
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("round-trips a validated snapshot through backfill, parity, and JSON export", async () => {
     const dataDir = await mkdtemp(path.join(os.tmpdir(), "saltbox-live-src-"));
     const outDir = await mkdtemp(path.join(os.tmpdir(), "saltbox-live-out-"));
@@ -127,7 +183,7 @@ async function truncateInventory(): Promise<void> {
       const parity = await verifyParity({ dataDir });
       expect(parity.ok, JSON.stringify(parity.diffs)).to.equal(true);
       expect(parity.diffs).to.have.length(0);
-      const exported = await exportPostgresToJson(outDir);
+      const exported = await exportPostgresToJson(outDir, { overwrite: true });
       expect(exported.ok).to.equal(true);
       await cp(path.join(dataDir, "purchase-documents"), path.join(outDir, "purchase-documents"), {
         recursive: true,

@@ -1,3 +1,4 @@
+import { readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -9,23 +10,56 @@ import {
 import { loadSystem } from "@/backend/server/pg-store";
 import { writePartition } from "@/backend/server/site-files";
 import { canonicalNowIso } from "@/lib/datetime";
-import { argValue, fail, printJson } from "@/backend/db/harness/cli";
+import { argValue, fail, hasFlag, positionalArg, printJson } from "@/backend/db/harness/cli";
 
-export async function exportPostgresToJson(outDir: string): Promise<{
+export async function outputDirectoryOccupied(outDir: string): Promise<boolean> {
+  try {
+    const info = await stat(outDir);
+    if (!info.isDirectory()) return true;
+    const entries = await readdir(outDir);
+    return entries.length > 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+export async function assertExportTarget(
+  outDir: string | undefined,
+  overwrite = false,
+): Promise<string> {
+  const trimmed = outDir?.trim();
+  if (!trimmed) {
+    throw new Error("Pass an explicit output directory with --out <dir>.");
+  }
+  const resolved = path.resolve(trimmed);
+  if (!overwrite && (await outputDirectoryOccupied(resolved))) {
+    throw new Error(
+      `Refusing to overwrite existing snapshot data in ${resolved}. Pass --overwrite to replace it.`,
+    );
+  }
+  return resolved;
+}
+
+export async function exportPostgresToJson(
+  outDir: string,
+  options: { overwrite?: boolean } = {},
+): Promise<{
   ok: boolean;
   outDir: string;
   exportedAt: string;
   users: number;
   sites: number;
 }> {
+  const resolved = await assertExportTarget(outDir, options.overwrite === true);
   const url = unpooledDatabaseUrl();
   if (!url) {
     throw new Error("DATABASE_URL_UNPOOLED or DATABASE_URL is required for export.");
   }
   const previousJson = process.env.SALTBOX_JSON_DATA_DIR;
   const previousSites = process.env.SALTBOX_SITE_DATABASE_DIR;
-  process.env.SALTBOX_JSON_DATA_DIR = outDir;
-  process.env.SALTBOX_SITE_DATABASE_DIR = path.join(outDir, "site-databases");
+  process.env.SALTBOX_JSON_DATA_DIR = resolved;
+  process.env.SALTBOX_SITE_DATABASE_DIR = path.join(resolved, "site-databases");
   const pool = createPool(url);
   try {
     await ensureDatabase(pool);
@@ -38,7 +72,7 @@ export async function exportPostgresToJson(outDir: string): Promise<{
       await writePartition(system);
       return {
         ok: true,
-        outDir,
+        outDir: resolved,
         exportedAt: canonicalNowIso(),
         users: system.users.length,
         sites: system.sites?.length ?? 0,
@@ -59,12 +93,14 @@ export async function exportPostgresToJson(outDir: string): Promise<{
 }
 
 async function main() {
-  const outDir =
-    argValue("--out-dir") ||
-    process.env.SALTBOX_JSON_DATA_DIR?.trim() ||
-    path.join(process.cwd(), "data");
   try {
-    const summary = await exportPostgresToJson(outDir);
+    const outDir = await assertExportTarget(
+      argValue("--out") || argValue("--out-dir") || positionalArg(),
+      hasFlag("--overwrite"),
+    );
+    const summary = await exportPostgresToJson(outDir, {
+      overwrite: hasFlag("--overwrite"),
+    });
     printJson(summary);
     process.exit(summary.ok ? 0 : 1);
   } catch (error) {

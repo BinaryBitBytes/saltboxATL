@@ -27,10 +27,7 @@ export type HealthResult = {
   body: HealthBody;
 };
 
-function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
-  return "PostgreSQL is unreachable.";
-}
+const SAFE_HEALTH_ERROR = "PostgreSQL is unreachable.";
 
 export async function checkDatabaseHealth(): Promise<HealthResult> {
   if (!usesPostgres()) {
@@ -97,6 +94,7 @@ export async function checkDatabaseHealth(): Promise<HealthResult> {
       client.release();
     }
   } catch (error) {
+    console.error("PostgreSQL health check failed.", error);
     return {
       statusCode: 503,
       body: {
@@ -104,7 +102,7 @@ export async function checkDatabaseHealth(): Promise<HealthResult> {
         storage: "postgres",
         database: "disconnected",
         ok: false,
-        error: errorMessage(error),
+        error: SAFE_HEALTH_ERROR,
       },
     };
   }

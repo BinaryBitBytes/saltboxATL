@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import type { PoolClient } from "pg";
 import { InventorySystemSchema } from "@/lib/inventory-schema";
 import {
-  applyLocalTimeouts,
+  acquireAdvisoryLock,
   createPool,
   ensureDatabase,
   unpooledDatabaseUrl,
@@ -25,8 +25,41 @@ export type BackfillSummary = {
   counts: Record<string, number>;
 };
 
+function jsonListEmpty(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length === 0;
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      return Array.isArray(parsed) && parsed.length === 0;
+    } catch {
+      return false;
+    }
+  }
+  return value == null;
+}
+
+async function ledgerIsDefaultEmpty(client: PoolClient): Promise<boolean> {
+  const result = await client.query<{
+    next_ordinal: number;
+    active_users: unknown;
+    reservations: unknown;
+  }>("SELECT next_ordinal, active_users, reservations FROM license_plate_ledger");
+  if ((result.rowCount ?? 0) === 0) return true;
+  if ((result.rowCount ?? 0) !== 1) return false;
+  const row = result.rows[0];
+  return (
+    Number(row?.next_ordinal ?? -1) === 0 &&
+    jsonListEmpty(row?.active_users) &&
+    jsonListEmpty(row?.reservations)
+  );
+}
+
 export async function targetIsEmpty(client: PoolClient): Promise<boolean> {
   for (const table of INVENTORY_TABLES) {
+    if (table === "license_plate_ledger") {
+      if (!(await ledgerIsDefaultEmpty(client))) return false;
+      continue;
+    }
     const result = await client.query<{ n: number }>(
       `SELECT count(*)::int AS n FROM ${table}`,
     );
@@ -68,12 +101,13 @@ export async function backfillFromSnapshot(options: {
   }
   const pool = createPool(url);
   try {
-    await ensureDatabase(pool);
+    if (!options.dryRun) {
+      await ensureDatabase(pool);
+    }
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      await applyLocalTimeouts(client);
-      await client.query("SELECT pg_advisory_xact_lock($1)", [1396789332]);
+      await acquireAdvisoryLock(client, 1396789332);
       if (!(await targetIsEmpty(client))) {
         throw new Error("Refusing to overwrite a non-empty Postgres target.");
       }
