@@ -1,26 +1,9 @@
-import { jsonError, jsonOk } from "@/backend/server/http";
-import { ensureDatabase, getPool, usesPostgres } from "@/backend/server/db";
+import { NextResponse } from "next/server";
+import { checkDatabaseHealth } from "@/backend/server/db-health";
 
 export const runtime = "nodejs";
 
 export async function GET() {
-  try {
-    if (!usesPostgres()) {
-      return jsonOk({
-        ok: true,
-        storage: "json-file",
-        database: "not configured",
-      });
-    }
-    await ensureDatabase();
-    const result = await getPool().query<{ now: string }>("SELECT now()::text AS now");
-    return jsonOk({
-      ok: true,
-      storage: "postgres",
-      database: "connected",
-      serverTime: result.rows[0]?.now,
-    });
-  } catch (error) {
-    return jsonError(error);
-  }
+  const result = await checkDatabaseHealth();
+  return NextResponse.json(result.body, { status: result.statusCode });
 }

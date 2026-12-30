@@ -44,7 +44,10 @@ import {
   mapZone,
 } from "@/backend/server/pg-mapper";
 
-export async function loadSystem(client: PoolClient): Promise<InventorySystem> {
+export async function loadSystem(
+  client: PoolClient,
+  options: { overlaySiteDatabases?: boolean } = {},
+): Promise<InventorySystem> {
   const rooms = await client.query("SELECT * FROM rooms ORDER BY name");
   const locations = await client.query("SELECT * FROM locations ORDER BY code");
   const users = await client.query("SELECT * FROM users ORDER BY email");
@@ -118,6 +121,9 @@ export async function loadSystem(client: PoolClient): Promise<InventorySystem> {
     `SELECT ${ALLOCATION_SQL_COLUMNS.join(", ")} FROM inventory_allocations ORDER BY created_at, id`,
   );
   system.allocations = allocations.rows.map(mapInventoryAllocation);
+  if (options.overlaySiteDatabases === false) {
+    return system;
+  }
   const payloads = await client.query("SELECT payload FROM site_databases");
   if ((payloads.rowCount ?? 0) > 0) {
     const documents = payloads.rows.map((row) => parseSiteDatabase(row.payload));
@@ -128,6 +134,10 @@ export async function loadSystem(client: PoolClient): Promise<InventorySystem> {
     return overlaid;
   }
   return system;
+}
+
+export async function loadNormalizedSystem(client: PoolClient): Promise<InventorySystem> {
+  return loadSystem(client, { overlaySiteDatabases: false });
 }
 
 export async function saveSystem(
@@ -711,12 +721,22 @@ export async function updatePostgres<T>(
   });
 }
 
+function autoImportDisabled(): boolean {
+  return (
+    process.env.SALTBOX_DISABLE_AUTO_IMPORT === "true" ||
+    process.env.SALTBOX_REQUIRE_POSTGRES === "true"
+  );
+}
+
 async function loadSeededSystem(client: PoolClient): Promise<InventorySystem> {
   let system = await loadSystem(client);
   const empty =
     system.rooms.length === 0 &&
     system.users.length === 0 &&
     system.inventoryItems.length === 0;
+  if (empty && autoImportDisabled()) {
+    return system;
+  }
   if (empty) {
     system = await readAssembledSystem();
   }

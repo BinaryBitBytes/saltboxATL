@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Pool, type PoolClient } from "pg";
+import tls from "node:tls";
+import { Pool, type PoolClient, type PoolConfig } from "pg";
 
 export const MIGRATIONS = [
   { id: "001_init", file: "schema.sql" },
@@ -26,16 +27,127 @@ export const MIGRATIONS = [
   { id: "021_inventory_allocations", file: "021_inventory_allocations.sql" },
 ] as const;
 
+/** Distinct from the inventory write lock so migrations and writers do not share a key. */
+export const MIGRATION_LOCK_KEY = 1396789333;
+export const INVENTORY_LOCK_KEY = 1396789332;
+
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+const TLS_MODES = new Set(["require", "verify-ca", "verify-full"]);
+
 let pool: Pool | undefined;
 let migrated = false;
+
+function envInt(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
 
 export function databaseUrl(): string | undefined {
   const value = process.env.DATABASE_URL?.trim();
   return value || undefined;
 }
 
+/** Direct/unpooled URL for migrations and harness admin work. */
+export function unpooledDatabaseUrl(): string | undefined {
+  const value = process.env.DATABASE_URL_UNPOOLED?.trim();
+  return value || databaseUrl();
+}
+
 export function usesPostgres(): boolean {
   return Boolean(databaseUrl());
+}
+
+export function assertStorageConfigured(): void {
+  if (requirePostgres() && !usesPostgres()) {
+    throw new Error(
+      "SALTBOX_REQUIRE_POSTGRES=true but DATABASE_URL is not set. JSON file storage is disabled.",
+    );
+  }
+}
+
+/**
+ * Explicit fail-closed switch. Production cutover should set this together
+ * with DATABASE_URL. It is not inferred from NODE_ENV so `next build`,
+ * local `next start`, and JSON-mode tests keep working without a database.
+ */
+export function requirePostgres(): boolean {
+  return process.env.SALTBOX_REQUIRE_POSTGRES === "true";
+}
+
+export function isLocalDatabaseHost(hostname: string): boolean {
+  return LOCAL_HOSTS.has(hostname.toLowerCase());
+}
+
+export type DatabaseTlsInspection = {
+  hostname: string;
+  localhost: boolean;
+  sslmode: string | null;
+  tlsRequested: boolean;
+};
+
+export function inspectDatabaseTls(connectionString: string): DatabaseTlsInspection {
+  const parsed = new URL(connectionString);
+  const sslmode = parsed.searchParams.get("sslmode");
+  const localhost = isLocalDatabaseHost(parsed.hostname);
+  return {
+    hostname: parsed.hostname,
+    localhost,
+    sslmode,
+    tlsRequested: Boolean(sslmode && TLS_MODES.has(sslmode)),
+  };
+}
+
+export function assertDatabaseTls(connectionString: string): DatabaseTlsInspection {
+  const inspection = inspectDatabaseTls(connectionString);
+  if (inspection.localhost || inspection.tlsRequested) return inspection;
+  const message =
+    `Remote database host ${inspection.hostname} is missing TLS. ` +
+    "Add sslmode=require (or verify-ca / verify-full) to the connection URL.";
+  if (process.env.SALTBOX_REQUIRE_DB_TLS === "true") {
+    throw new Error(message);
+  }
+  console.warn(message);
+  return inspection;
+}
+
+function sslConfig(connectionString: string): PoolConfig["ssl"] {
+  const sslmode = inspectDatabaseTls(connectionString).sslmode;
+  if (!sslmode || sslmode === "disable") return undefined;
+  if (sslmode === "verify-full" || sslmode === "verify-ca") {
+    return { rejectUnauthorized: true };
+  }
+  if (sslmode === "require" || sslmode === "prefer" || sslmode === "allow") {
+    return { rejectUnauthorized: false };
+  }
+  return undefined;
+}
+
+export function poolTimeouts() {
+  return {
+    max: envInt("SALTBOX_DB_POOL_MAX", 10),
+    connectionTimeoutMillis: envInt("SALTBOX_DB_CONNECTION_TIMEOUT_MS", 10_000),
+    idleTimeoutMillis: envInt("SALTBOX_DB_IDLE_TIMEOUT_MS", 30_000),
+    statementTimeoutMs: envInt("SALTBOX_DB_STATEMENT_TIMEOUT_MS", 30_000),
+    lockTimeoutMs: envInt("SALTBOX_DB_LOCK_TIMEOUT_MS", 10_000),
+  };
+}
+
+export function createPool(connectionString: string): Pool {
+  assertDatabaseTls(connectionString);
+  const timeouts = poolTimeouts();
+  const next = new Pool({
+    connectionString,
+    max: timeouts.max,
+    connectionTimeoutMillis: timeouts.connectionTimeoutMillis,
+    idleTimeoutMillis: timeouts.idleTimeoutMillis,
+    ssl: sslConfig(connectionString),
+  });
+  next.on("error", (error) => {
+    console.error("PostgreSQL pool idle client error.", error);
+  });
+  return next;
 }
 
 export function getPool(): Pool {
@@ -44,23 +156,101 @@ export function getPool(): Pool {
     throw new Error("DATABASE_URL is not set.");
   }
   if (!pool) {
-    pool = new Pool({
-      connectionString: url,
-      max: 10,
-    });
+    pool = createPool(url);
   }
   return pool;
+}
+
+export async function closePool(): Promise<void> {
+  if (!pool) {
+    migrated = false;
+    return;
+  }
+  const current = pool;
+  pool = undefined;
+  migrated = false;
+  await current.end();
+}
+
+export function resetMigratedForTests(): void {
+  migrated = false;
 }
 
 function migrationSql(file: string): string {
   return fs.readFileSync(path.join(process.cwd(), "backend/db", file), "utf8");
 }
 
-export async function ensureDatabase(): Promise<void> {
-  if (!usesPostgres() || migrated) return;
-  const client = await getPool().connect();
+type TlsStream = {
+  encrypted?: boolean;
+  authorized?: boolean;
+  getProtocol?: () => string | null;
+};
+
+type TlsAwareClient = PoolClient & {
+  ssl?: boolean;
+  connection?: { stream?: TlsStream };
+};
+
+/**
+ * Neon terminates TLS at the proxy, so `pg_stat_ssl` describes the
+ * pooler-to-Postgres hop and can be false on an encrypted client socket.
+ * Prefer the Node TLS socket state for the client connection.
+ */
+export function socketTlsActive(client: PoolClient): boolean {
+  const stream = (client as TlsAwareClient).connection?.stream;
+  if (!stream) return false;
+  if (stream instanceof tls.TLSSocket) {
+    return stream.encrypted === true && Boolean(stream.getProtocol());
+  }
+  return stream.encrypted === true && (stream.getProtocol == null || Boolean(stream.getProtocol()));
+}
+
+export async function readTlsActive(client: PoolClient): Promise<boolean> {
+  if (socketTlsActive(client)) return true;
+  const ssl = await client.query<{ ssl: boolean }>(
+    "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+  );
+  return ssl.rows[0]?.ssl === true;
+}
+
+export async function applyStatementTimeout(client: PoolClient): Promise<void> {
+  const timeouts = poolTimeouts();
+  await client.query("SELECT set_config('statement_timeout', $1, true)", [
+    String(timeouts.statementTimeoutMs),
+  ]);
+}
+
+export async function applyLockTimeout(client: PoolClient): Promise<void> {
+  const timeouts = poolTimeouts();
+  await client.query("SELECT set_config('lock_timeout', $1, true)", [
+    String(timeouts.lockTimeoutMs),
+  ]);
+}
+
+export async function applyLocalTimeouts(client: PoolClient): Promise<void> {
+  await applyStatementTimeout(client);
+  await applyLockTimeout(client);
+}
+
+/** Wait for the advisory lock without inheriting the short row-lock timeout. */
+export async function acquireAdvisoryLock(
+  client: PoolClient,
+  key: number,
+): Promise<void> {
+  await applyStatementTimeout(client);
+  await client.query("SELECT set_config('lock_timeout', '0', true)");
+  await client.query("SELECT pg_advisory_xact_lock($1)", [key]);
+  await applyLockTimeout(client);
+}
+
+export async function ensureDatabase(target?: Pool): Promise<void> {
+  const active = target ?? (usesPostgres() ? getPool() : undefined);
+  if (!active) return;
+  if (!target && migrated) return;
+  const client = await active.connect();
   try {
     await client.query("BEGIN");
+    await acquireAdvisoryLock(client, MIGRATION_LOCK_KEY);
     await client.query(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         id TEXT PRIMARY KEY,
@@ -79,7 +269,7 @@ export async function ensureDatabase(): Promise<void> {
       ]);
     }
     await client.query("COMMIT");
-    migrated = true;
+    if (!target) migrated = true;
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -95,7 +285,7 @@ export async function withInventoryLock<T>(
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
-    await client.query("SELECT pg_advisory_xact_lock(1396789332)");
+    await acquireAdvisoryLock(client, INVENTORY_LOCK_KEY);
     const result = await work(client);
     await client.query("COMMIT");
     return result;

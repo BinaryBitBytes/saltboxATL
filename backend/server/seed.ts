@@ -1018,9 +1018,14 @@ export function resetDemoPasswordCheckForTests(): void {
   demoPasswordsChecked = false;
 }
 
+export function demoUsersDisabled(): boolean {
+  return process.env.SALTBOX_DISABLE_DEMO_USERS === "true";
+}
+
 export async function ensureDemoUsers(
   system: InventorySystem,
 ): Promise<boolean> {
+  if (demoUsersDisabled()) return false;
   if (!system.users) system.users = [];
 
   const checkPasswords = !demoPasswordsChecked;

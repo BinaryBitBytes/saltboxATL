@@ -1,9 +1,9 @@
 import "server-only";
 
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { UuidSchema } from "@/lib/inventory-schema";
 import { ValidationError } from "@/lib/validation/errors";
+import { documentObjectKey, getBinaryStorage } from "@/backend/server/storage";
 
 const DOCUMENT_DIR = path.join(process.cwd(), "data", "purchase-documents");
 
@@ -25,8 +25,7 @@ export async function writePurchaseDocumentFile(
   bytes: Uint8Array,
   redacted = false,
 ): Promise<void> {
-  await mkdir(DOCUMENT_DIR, { recursive: true });
-  await writeFile(purchaseDocumentPath(id, redacted), bytes);
+  await getBinaryStorage().put(documentObjectKey(safeDocumentId(id), redacted), bytes);
 }
 
 export async function readPurchaseDocumentFile(
@@ -34,7 +33,7 @@ export async function readPurchaseDocumentFile(
   redacted = false,
 ): Promise<Uint8Array> {
   try {
-    return await readFile(purchaseDocumentPath(id, redacted));
+    return await getBinaryStorage().get(documentObjectKey(safeDocumentId(id), redacted));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       throw new ValidationError("Purchase document file is missing.", 404);
@@ -47,10 +46,5 @@ export async function deletePurchaseDocumentFile(
   id: string,
   redacted = false,
 ): Promise<void> {
-  try {
-    await unlink(purchaseDocumentPath(id, redacted));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
-  }
+  await getBinaryStorage().delete(documentObjectKey(safeDocumentId(id), redacted));
 }

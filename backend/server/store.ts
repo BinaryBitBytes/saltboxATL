@@ -1,5 +1,5 @@
 import { connection } from "next/server";
-import { usesPostgres } from "@/backend/server/db";
+import { assertStorageConfigured, usesPostgres } from "@/backend/server/db";
 import { readFromPostgres, updatePostgres } from "@/backend/server/pg-store";
 import { resolveViewerSite, type ViewerSite } from "@/backend/server/site-context";
 import {
@@ -32,6 +32,7 @@ import {
 } from "@/lib/validation/dom-hydration";
 
 export async function readFullSystem(): Promise<InventorySystem> {
+  assertStorageConfigured();
   const system = usesPostgres() ? await readFromPostgres() : await readAssembledSystem();
   reconcilePersistedAllocations(system, nowIso());
   return system;
@@ -73,6 +74,7 @@ async function readJsonScoped(viewer: ViewerSite): Promise<InventorySystem> {
 }
 
 async function readScopedSystem(): Promise<InventorySystem> {
+  assertStorageConfigured();
   const viewer = await resolveViewerSite();
   if (usesPostgres()) {
     const full = await readFromPostgres();
@@ -87,6 +89,7 @@ async function readScopedSystem(): Promise<InventorySystem> {
 }
 
 export async function readMultiSiteSystem(): Promise<InventorySystem> {
+  assertStorageConfigured();
   const viewer = await resolveViewerSite();
   if (!viewer.role || !canAccessMultiSite(viewer.role)) {
     throw new Error("You do not have permission to do that.");
@@ -114,6 +117,7 @@ export async function readSystem(): Promise<InventorySystem> {
 
 /** Every work site in the viewer's division, including transfer trailers between them. */
 export async function readDivisionInventory(): Promise<InventorySystem> {
+  assertStorageConfigured();
   const viewer = await resolveViewerSite();
   if (usesPostgres()) {
     const full = await readFromPostgres();
@@ -150,6 +154,7 @@ async function applyScoped<T>(
 export async function updateSystem<T>(
   mutator: (system: InventorySystem) => T | Promise<T>,
 ): Promise<T> {
+  assertStorageConfigured();
   const viewer = await resolveViewerSite();
   if (usesPostgres()) {
     return updatePostgres((full) => applyScoped(full, viewer, mutator));
