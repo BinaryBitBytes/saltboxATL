@@ -1,5 +1,6 @@
 import { createId } from "@/backend/server/helperUtils";
 import { damageLogHighlight } from "@/lib/inventory/damage";
+import { normalizeBatch, normalizeSku } from "@/lib/inventory/normalize";
 import {
   INVENTORY_TRANSACTION_TYPES,
   type InventoryAllocation,
@@ -16,7 +17,8 @@ export const ALLOCATION_LOG_HIGHLIGHT =
 export const RELEASE_LOG_HIGHLIGHT =
   "border-yellow-400/80 bg-yellow-100/90 dark:border-yellow-200/60 dark:bg-yellow-950/60";
 
-const STOCK_LOG_LIMIT = 5000;
+/** Display/read page size. History itself is never truncated. */
+export const STOCK_LOG_READ_LIMIT = 500;
 
 const STOCK_LOG_TYPE_LABELS = {
   receiving: "Receiving",
@@ -59,7 +61,19 @@ export function stockLogHighlight(type: string): string | undefined {
 
 type HistorySystem = {
   transactions?: InventoryTransaction[];
+  locations?: Array<{ id: string; siteId?: string | null }>;
 };
+
+let readHistoryActor:
+  | (() => { actorKind: "user" | "system"; actorUserId: string | null })
+  | undefined;
+
+/** Server startup binds the session actor. The stock-log module stays free of async_hooks. */
+export function setStockHistoryActorReader(
+  reader: () => { actorKind: "user" | "system"; actorUserId: string | null },
+): void {
+  readHistoryActor = reader;
+}
 
 export function pushStockHistory(
   system: HistorySystem,
@@ -81,9 +95,24 @@ export function pushStockHistory(
     division?: string;
     quantityBefore?: number;
     quantityAfter?: number;
+    siteId?: string | null;
+    actorUserId?: string | null;
+    actorKind?: "user" | "system";
   },
 ): InventoryTransaction {
-  const sku = input.sku.trim();
+  const sku = normalizeSku(input.sku);
+  const location = input.locationId
+    ? system.locations?.find((entry) => entry.id === input.locationId)
+    : undefined;
+  const sessionActor = readHistoryActor?.();
+  const actorKind =
+    input.actorKind ??
+    sessionActor?.actorKind ??
+    (input.actorUserId ? "user" : "system");
+  const actorUserId =
+    actorKind === "user"
+      ? input.actorUserId ?? sessionActor?.actorUserId ?? null
+      : null;
   const entry: InventoryTransaction = {
     id: createId(),
     division: input.division === "security" ? "security" : input.division ? "hyperscale" : undefined,
@@ -91,7 +120,7 @@ export function pushStockHistory(
     occurredAt: input.occurredAt,
     sku: sku || "STOCK",
     upc: input.upc,
-    batch: input.batch ?? null,
+    batch: normalizeBatch(input.batch ?? null),
     inventoryItemId: input.inventoryItemId ?? null,
     locationId: input.locationId ?? null,
     destinationLocationId: input.destinationLocationId ?? null,
@@ -103,12 +132,12 @@ export function pushStockHistory(
     referenceId: input.referenceId,
     createdBy: input.createdBy,
     notes: input.notes,
+    siteId: input.siteId ?? location?.siteId ?? null,
+    actorUserId,
+    actorKind,
   };
   if (!system.transactions) system.transactions = [];
   system.transactions.unshift(entry);
-  if (system.transactions.length > STOCK_LOG_LIMIT) {
-    system.transactions.length = STOCK_LOG_LIMIT;
-  }
   return entry;
 }
 

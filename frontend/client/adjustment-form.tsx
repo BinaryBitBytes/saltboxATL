@@ -116,9 +116,11 @@ export function AdjustmentForm({
           onSubmit={form.handleSubmit((values) => {
             setError(null);
             startTransition(async () => {
+              const selected = inventory.find((row) => row.id === values.inventoryItemId);
               const result = await createAdjustment({
                 type: values.type,
                 inventoryItemId: values.inventoryItemId || undefined,
+                version: selected?.version,
                 locationId: values.locationId || undefined,
                 quantity: Number(values.quantity),
                 reason: values.reason,

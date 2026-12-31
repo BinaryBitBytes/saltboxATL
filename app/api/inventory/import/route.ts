@@ -26,6 +26,9 @@ export async function POST(request: Request) {
       typeof confirmationRaw === "string" && confirmationRaw.trim()
         ? Number(confirmationRaw)
         : undefined;
+    const versionRaw = form.get("version") ?? form.get("expectedVersion");
+    const expectedVersion =
+      typeof versionRaw === "string" && versionRaw.trim() ? Number(versionRaw) : undefined;
 
     const data = await importInventorySpreadsheet({
       text,
@@ -36,6 +39,7 @@ export async function POST(request: Request) {
       confirmationQuantity: Number.isFinite(confirmationQuantity)
         ? confirmationQuantity
         : undefined,
+      expectedVersion: Number.isFinite(expectedVersion) ? expectedVersion : undefined,
     });
     return jsonOk(data);
   } catch (error) {

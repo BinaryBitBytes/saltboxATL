@@ -71,8 +71,30 @@ export async function exportPostgresToJson(
       await client.query("BEGIN");
       await applyLocalTimeouts(client);
       const system = await loadSystem(client);
+      const rawCartons = await client.query<{ id: string; cartons: unknown }>(
+        "SELECT id, cartons FROM inventory_items",
+      );
+      const cartonsById = new Map(rawCartons.rows.map((row) => [row.id, row.cartons]));
+      for (const item of system.inventoryItems) {
+        const stored = cartonsById.get(item.id);
+        if (!Array.isArray(stored)) continue;
+        const invalid = stored.some((entry) => {
+          if (!entry || typeof entry !== "object") return true;
+          const carton = entry as { licensePlateNumber?: unknown; quantity?: unknown };
+          return (
+            typeof carton.licensePlateNumber !== "string" ||
+            !/^\d{8}$/.test(carton.licensePlateNumber) ||
+            !Number.isInteger(Number(carton.quantity)) ||
+            Number(carton.quantity) <= 0
+          );
+        });
+        if (invalid) {
+          console.error("Flagged invalid export carton.", { itemId: item.id });
+          item.cartons = stored as typeof item.cartons;
+        }
+      }
       await client.query("COMMIT");
-      await writePartition(system);
+      await writePartition(system, { keepInvalidCartons: true });
       await exportStorageBinaries(resolved, system, storage);
       return {
         ok: true,

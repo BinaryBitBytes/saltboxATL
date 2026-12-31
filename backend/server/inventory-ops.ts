@@ -12,6 +12,8 @@ import {
   type InventoryLineDetails,
 } from "@/lib/inventory/details";
 import { inventoryKey } from "@/lib/inventory/keys";
+import { DuplicateInventoryError } from "@/backend/server/persist-errors";
+import { normalizeBatch, normalizeSku, normalizeUpc } from "@/lib/inventory/normalize";
 import {
   assertDamageChangesBalance,
   resolveDamageHoldLocation,
@@ -72,13 +74,21 @@ export function recountPallet(pallet: Pallet): Pallet {
   };
 }
 
-function itemMap(items: InventoryItem[]) {
-  return new Map(
-    items.map((item) => [
-      inventoryKey(item.sku, item.batch, item.locationId),
-      item,
-    ]),
-  );
+function itemMap(items: InventoryItem[], key?: string) {
+  const map = new Map<string, InventoryItem>();
+  const duplicates = new Set<string>();
+  for (const item of items) {
+    const itemKey = inventoryKey(item.sku, item.batch, item.locationId);
+    if (map.has(itemKey)) duplicates.add(itemKey);
+    map.set(itemKey, item);
+  }
+  if (key && duplicates.has(key)) {
+    const item = map.get(key);
+    throw new DuplicateInventoryError(
+      `Duplicate inventory lines share SKU ${item?.sku ?? ""}, batch ${item?.batch ?? ""}, and location ${item?.locationId ?? ""}.`,
+    );
+  }
+  return map;
 }
 
 export function addQuantity(
@@ -95,8 +105,14 @@ export function addQuantity(
   },
 ): { items: InventoryItem[]; change: StockChange } {
   assertPositiveQuantity(input.quantity);
-  const map = itemMap(items);
+  input = {
+    ...input,
+    sku: normalizeSku(input.sku),
+    batch: normalizeBatch(input.batch),
+    upc: normalizeUpc(input.upc),
+  };
   const key = inventoryKey(input.sku, input.batch, input.locationId);
+  const map = itemMap(items, key);
   const existing = map.get(key);
 
   if (existing) {
@@ -113,9 +129,8 @@ export function addQuantity(
       },
       input.details,
     );
-    map.set(key, next);
     return {
-      items: [...map.values()],
+      items: items.map((item) => (item.id === next.id ? next : item)),
       change: {
         inventoryItemId: next.id,
         sku: next.sku,
@@ -147,9 +162,8 @@ export function addQuantity(
     },
     input.details,
   );
-  map.set(key, created);
   return {
-    items: [...map.values()],
+    items: [...items, created],
     change: {
       inventoryItemId: created.id,
       sku: created.sku,
@@ -215,8 +229,14 @@ export function setOnHandQuantity(
   },
 ): { items: InventoryItem[]; change: StockChange | null } {
   assertFiniteQuantity(input.quantity);
-  const map = itemMap(items);
+  input = {
+    ...input,
+    sku: normalizeSku(input.sku),
+    batch: normalizeBatch(input.batch),
+    upc: normalizeUpc(input.upc),
+  };
   const key = inventoryKey(input.sku, input.batch, input.locationId);
+  const map = itemMap(items, key);
   const existing = map.get(key);
 
   if (!existing) {
@@ -240,9 +260,8 @@ export function setOnHandQuantity(
       },
       input.details,
     );
-    map.set(key, created);
     return {
-      items: [...map.values()],
+      items: [...items, created],
       change: {
         inventoryItemId: created.id,
         sku: created.sku,
@@ -275,9 +294,8 @@ export function setOnHandQuantity(
     },
     input.details,
   );
-  map.set(key, next);
   return {
-    items: [...map.values()],
+    items: items.map((item) => (item.id === next.id ? next : item)),
     change: {
       inventoryItemId: next.id,
       sku: next.sku,

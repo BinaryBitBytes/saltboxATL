@@ -48,6 +48,20 @@ describe("harness parity verifier", () => {
     expect(canonicalSystemHash(left)).to.equal(canonicalSystemHash(right));
   });
 
+  it("treats omitted default fields as the stored defaults", () => {
+    const left = createSeedSystem();
+    const right = clone(left);
+    if (left.inventoryItems[0]) {
+      delete (left.inventoryItems[0] as { manufacturer?: string }).manufacturer;
+      right.inventoryItems[0]!.manufacturer = "";
+    }
+    if (left.users[0]) {
+      left.users[0].createdAt = "2026-01-02T03:04:05.000Z";
+      right.users[0]!.createdAt = "2026-01-02T03:04:05Z";
+    }
+    expect(canonicalSystemHash(left)).to.equal(canonicalSystemHash(right));
+  });
+
   it("detects a mismatched SKU", () => {
     const left = createSeedSystem();
     const right = clone(left);

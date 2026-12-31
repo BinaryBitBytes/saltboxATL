@@ -7,8 +7,8 @@ import {
   ContainerSchema,
   DivisionSchema,
   InventoryItemSchema,
-  InventorySystemSchema,
   InventoryTransactionSchema,
+  type InventoryTransaction,
   LicensePlateSchema,
   LocationSchema,
   RoomSchema,
@@ -168,6 +168,35 @@ function dedupeById<T extends { id: string }>(records: readonly T[]): T[] {
   return [...map.values()];
 }
 
+function transactionSiteId(
+  system: InventorySystem,
+  txn: InventoryTransaction,
+  locationSites: Map<string, string>,
+): string | null {
+  if (txn.siteId) return txn.siteId;
+  if (txn.locationId && locationSites.get(txn.locationId)) {
+    return locationSites.get(txn.locationId) ?? null;
+  }
+  if (txn.destinationLocationId && locationSites.get(txn.destinationLocationId)) {
+    return locationSites.get(txn.destinationLocationId) ?? null;
+  }
+  return null;
+}
+
+/** Log rows that do not belong to a known site stay on the catalog, not in a site file. */
+export function unscopedTransactions(system: InventorySystem): InventoryTransaction[] {
+  const locationSites = new Map<string, string>();
+  for (const location of system.locations ?? []) {
+    const siteId = locationSiteId(system, location);
+    if (siteId) locationSites.set(location.id, siteId);
+  }
+  const siteIds = new Set((system.sites ?? []).map((site) => site.id));
+  return (system.transactions ?? []).filter((txn) => {
+    const siteId = transactionSiteId(system, txn, locationSites);
+    return !siteId || !siteIds.has(siteId);
+  });
+}
+
 export function partitionSiteDatabases(system: InventorySystem): SiteDatabaseDocument[] {
   const sites = system.sites ?? [];
   if (sites.length === 0) return [];
@@ -277,14 +306,9 @@ export function partitionSiteDatabases(system: InventorySystem): SiteDatabaseDoc
   }
 
   for (const txn of system.transactions ?? []) {
-    const siteId =
-      (txn.locationId ? locationSites.get(txn.locationId) : undefined) ??
-      (txn.destinationLocationId
-        ? locationSites.get(txn.destinationLocationId)
-        : undefined) ??
-      primarySiteId(system, divisionOf(txn));
-    if (!siteId) continue;
-    docs.get(siteId)?.transactions.push(txn);
+    const siteId = transactionSiteId(system, txn, locationSites);
+    if (!siteId || !docs.get(siteId)) continue;
+    docs.get(siteId)?.transactions.push({ ...txn, siteId });
   }
 
   return [...docs.values()].sort((left, right) =>
@@ -304,7 +328,7 @@ export function withoutSiteInventory(system: InventorySystem): InventorySystem {
   next.licensePlates = [];
   next.containers = [];
   next.inventoryItems = [];
-  next.transactions = [];
+  next.transactions = unscopedTransactions(system);
   return next;
 }
 
@@ -434,17 +458,19 @@ export function commitWorkingCopy(
     }
   }
   next.sites = [...siteMap.values()];
+  next.transactions = dedupeById([
+    ...(catalog.transactions ?? []),
+    ...unscopedTransactions(working),
+  ]);
 
   const stripped = withoutSiteInventory(next);
-  const extracted = partitionSiteDatabases(working).map((document) =>
-    SiteDatabaseDocumentSchema.parse(document),
-  );
+  const extracted = partitionSiteDatabases(working);
   if (!extracted.some((document) => document.siteId === siteId)) {
     const active = siteMap.get(siteId);
-    if (active) extracted.push(SiteDatabaseDocumentSchema.parse(emptyDocument(active)));
+    if (active) extracted.push(emptyDocument(active));
   }
   return {
-    catalog: InventorySystemSchema.parse(stripped),
+    catalog: stripped,
     sites: extracted,
   };
 }
@@ -473,6 +499,16 @@ export function openDivisionWorkingCopy(
   return merged;
 }
 
+function mergeUnscopedTransactions(
+  target: InventorySystem,
+  scoped: InventorySystem,
+): InventoryTransaction[] {
+  const merged = new Map<string, InventoryTransaction>();
+  for (const txn of unscopedTransactions(target)) merged.set(txn.id, txn);
+  for (const txn of unscopedTransactions(scoped)) merged.set(txn.id, txn);
+  return [...merged.values()];
+}
+
 export function mergeSite(
   target: InventorySystem,
   scoped: InventorySystem,
@@ -482,6 +518,10 @@ export function mergeSite(
   const others = partitionSiteDatabases(target).filter((document) => document.siteId !== siteId);
   const active = partitionSiteDatabases(scoped);
   const rebuilt = applySiteDocuments(target, [...others, ...active]);
+  rebuilt.transactions = dedupeById([
+    ...(rebuilt.transactions ?? []),
+    ...mergeUnscopedTransactions(target, scoped),
+  ]);
   rebuilt.purchaseOrders = scoped.purchaseOrders;
   rebuilt.purchaseDocuments = scoped.purchaseDocuments ?? [];
   rebuilt.receivingOrders = scoped.receivingOrders;
@@ -507,11 +547,19 @@ export function mergeSite(
   return rebuilt;
 }
 
-export function scopeToSite(system: InventorySystem, siteId: string): InventorySystem {
+export function scopeToSite(
+  system: InventorySystem,
+  siteId: string,
+  options: { includeUnscoped?: boolean } = {},
+): InventorySystem {
   const document = partitionSiteDatabases(system).find((entry) => entry.siteId === siteId);
   const cleared = withoutSiteInventory(system);
   const merged = document ? mergeSiteDocument(cleared, document) : cleared;
   merged.sites = (system.sites ?? []).filter((site) => site.id === siteId);
+  const siteRows = (merged.transactions ?? []).filter((txn) => txn.siteId === siteId);
+  merged.transactions = options.includeUnscoped
+    ? dedupeById([...siteRows, ...unscopedTransactions(system)])
+    : siteRows;
   return merged;
 }
 

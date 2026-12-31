@@ -1,5 +1,5 @@
 import { T } from "@/frontend/client/language";
-import { getSystem } from "@/backend/server/store";
+import { getFullLogSystem } from "@/backend/server/store";
 import { requirePermission } from "@/backend/server/dal";
 import { enrichInventory } from "@/backend/server/inventory-service";
 import { buildCubingLocations } from "@/lib/cubing/capacity";
@@ -9,7 +9,7 @@ import type { LocationCubeRow } from "@/frontend/client/location-cube-table";
 
 export default async function DamagesPage() {
   await requirePermission("damageInventory");
-  const system = await getSystem();
+  const system = await getFullLogSystem();
   const report = buildDamageReport(system.transactions);
   const locationCodes = new Map(
     system.locations.map((location) => [location.id, location.code]),

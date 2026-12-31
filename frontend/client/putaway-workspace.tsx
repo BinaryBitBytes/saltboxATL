@@ -11,7 +11,7 @@ import {
   allocatePutawayQuantity,
   type PutawaySlot,
 } from "@/lib/cubing/putaway-allocation";
-import { FORCED_CUBE_LABEL, FORCED_CUBE_ROW_CLASS, isForcedCube } from "@/lib/cubing/forced-cube";
+import { FORCED_CUBE_LABEL, FORCED_CUBE_ROW_CLASS } from "@/lib/cubing/forced-cube";
 import { PalletCubeDirective } from "@/frontend/client/pallet-cube-directive";
 import { isAwaitingPutaway } from "@/lib/inventory-schema";
 import { casesPendingPutaway, isCasePutawayPosted } from "@/lib/receiving/reopen";

@@ -101,6 +101,8 @@ function stampDivision(value: unknown): unknown {
   return value;
 }
 
+const PARITY_IGNORED_KEYS = new Set<string>(["storeVersion"]);
+
 function normalizeValue(value: unknown): unknown {
   if (value === undefined) return undefined;
   if (typeof value === "string") {
@@ -117,7 +119,13 @@ function normalizeValue(value: unknown): unknown {
   }
   if (value && typeof value === "object") {
     const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([key, entry]) => key !== "passwordHash" && entry !== undefined && entry !== null)
+      .filter(
+        ([key, entry]) =>
+          key !== "passwordHash" &&
+          !PARITY_IGNORED_KEYS.has(key) &&
+          entry !== undefined &&
+          entry !== null,
+      )
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([key, entry]) => [key, normalizeValue(entry)]);
     return Object.fromEntries(entries);
@@ -135,9 +143,19 @@ export function canonicalizeSystem(system: InventorySystem): InventorySystem {
   }
   for (const txn of parsed.transactions) {
     txn.cubeForced = txn.cubeForced === true;
+    txn.actorKind = txn.actorKind ?? "system";
+    txn.actorUserId = txn.actorUserId ?? null;
+    txn.siteId = txn.siteId ?? null;
   }
   for (const item of parsed.inventoryItems) {
     item.cubeForced = item.cubeForced === true;
+    item.version = item.version ?? 1;
+    item.manufacturer = item.manufacturer ?? "";
+    item.color = item.color ?? null;
+    item.cartons = item.cartons ?? [];
+  }
+  for (const location of parsed.locations) {
+    location.isActive = location.isActive !== false;
   }
   return stampDivision(redactUsers(parsed)) as InventorySystem;
 }
@@ -147,10 +165,14 @@ function canonicalizeSiteDocument(document: ReturnType<typeof parseSiteDatabase>
   for (const txn of next.transactions) {
     txn.cubeForced = txn.cubeForced === true;
     txn.division = asDivision(txn.division);
+    txn.actorKind = txn.actorKind ?? "system";
+    txn.actorUserId = txn.actorUserId ?? null;
+    txn.siteId = txn.siteId ?? null;
   }
   for (const item of next.inventoryItems) {
     item.cubeForced = item.cubeForced === true;
     item.division = asDivision(item.division);
+    item.version = item.version ?? 1;
   }
   return stampDivision(next) as ReturnType<typeof parseSiteDatabase>;
 }

@@ -45,43 +45,111 @@ import {
   defaultStorageClass,
   type StorageClass,
 } from "@/lib/cubing/measure";
-import { asDivision } from "@/lib/divisions";
+import { asDivision, divisionForRole } from "@/lib/divisions";
 import type { Division } from "@/lib/inventory-schema";
 
 function storedDivision(value: string | null | undefined): Division {
   return asDivision(value);
 }
 
-function parseBackorderLines(raw: unknown): ReceivingOrder["backorderLines"] {
-  const parsed = BackorderLineSchema.array().safeParse(raw ?? []);
-  return parsed.success ? parsed.data : [];
+const RECEIVING_STATUSES = new Set(["draft", "in-progress", "received", "completed", "cancelled"]);
+const SHIPPING_STATUSES = new Set(["draft", "picking", "packed", "shipped", "cancelled"]);
+
+export function receivingStatusOrDraft(status: string): ReceivingOrder["status"] {
+  if (!RECEIVING_STATUSES.has(status)) {
+    console.error("Flagged invalid receiving status for review.", { status });
+  }
+  return status;
+}
+
+export function shippingStatusOrDraft(status: string): ShippingOrder["status"] {
+  if (!SHIPPING_STATUSES.has(status)) {
+    console.error("Flagged invalid shipping status for review.", { status });
+  }
+  return status;
+}
+
+export type StoredJsonParse<T> = {
+  value: T;
+  invalid: boolean;
+  error?: string;
+};
+
+function recoverLegacyPallet(entry: unknown): unknown {
+  if (!entry || typeof entry !== "object") return entry;
+  const row = entry as Record<string, unknown>;
+  if (row.cases != null && !Array.isArray(row.cases)) return row;
+  const cases = Array.isArray(row.cases)
+    ? row.cases.map((item) => {
+        if (!item || typeof item !== "object") return item;
+        const caseRow = item as Record<string, unknown>;
+        return {
+          ...caseRow,
+          manufacturer: caseRow.manufacturer ?? "",
+          color: caseRow.color === undefined ? null : caseRow.color,
+        };
+      })
+    : row.cases === undefined
+      ? []
+      : row.cases;
+  return {
+    ...row,
+    trackingNumber: row.trackingNumber ?? "",
+    cases,
+  };
+}
+
+export function parseStoredPalletsResult(raw: unknown): StoredJsonParse<Pallet[]> {
+  if (raw === undefined) return { value: [], invalid: false };
+  if (raw === null || !Array.isArray(raw)) {
+    return {
+      value: [],
+      invalid: true,
+      error: "Stored pallets are not an array.",
+    };
+  }
+  const parsed = PalletSchema.array().safeParse(raw);
+  if (parsed.success) return { value: parsed.data, invalid: false };
+  const recovered = raw.map((entry) => recoverLegacyPallet(entry));
+  const recoveredParsed = PalletSchema.array().safeParse(recovered);
+  if (recoveredParsed.success) return { value: recoveredParsed.data, invalid: false };
+  const kept: Pallet[] = [];
+  let invalid = false;
+  for (const entry of recovered) {
+    const one = PalletSchema.safeParse(entry);
+    if (one.success) kept.push(one.data);
+    else invalid = true;
+  }
+  return {
+    value: kept,
+    invalid,
+    error: invalid ? "One or more stored pallets failed validation." : undefined,
+  };
+}
+
+export function parseBackorderLinesResult(
+  raw: unknown,
+): StoredJsonParse<ReceivingOrder["backorderLines"]> {
+  // A missing field is an empty list. JSON null is stored data and must be quarantined.
+  if (raw === undefined) return { value: [], invalid: false };
+  if (raw === null || !Array.isArray(raw)) {
+    return {
+      value: [],
+      invalid: true,
+      error: "Stored backorder lines are not an array.",
+    };
+  }
+  const parsed = BackorderLineSchema.array().safeParse(raw);
+  if (parsed.success) return { value: parsed.data, invalid: false };
+  return {
+    value: [],
+    invalid: true,
+    error: "Stored backorder lines failed validation.",
+  };
 }
 
 export function parseStoredPallets(raw: unknown): Pallet[] {
-  const parsed = PalletSchema.array().safeParse(raw ?? []);
-  if (parsed.success) return parsed.data;
-  if (!Array.isArray(raw)) return [];
-  return raw.flatMap((entry) => {
-    if (!entry || typeof entry !== "object") return [];
-    const row = entry as Record<string, unknown>;
-    const cases = Array.isArray(row.cases)
-      ? row.cases.map((item) => {
-          if (!item || typeof item !== "object") return item;
-          const caseRow = item as Record<string, unknown>;
-          return {
-            ...caseRow,
-            manufacturer: caseRow.manufacturer ?? "",
-            color: caseRow.color === undefined ? null : caseRow.color,
-          };
-        })
-      : [];
-    const one = PalletSchema.safeParse({
-      ...row,
-      trackingNumber: row.trackingNumber ?? "",
-      cases,
-    });
-    return one.success ? [one.data] : [];
-  });
+  return parseStoredPalletsResult(raw).value;
 }
 
 export function iso(value: Date | string | null | undefined): string | undefined {
@@ -294,31 +362,60 @@ export function mapLicensePlate(row: {
   };
 }
 
-function storedCartons(value: unknown): InventoryItem["cartons"] {
+export function storedCartonsResult(value: unknown): StoredJsonParse<InventoryItem["cartons"]> {
   const parsed = storedJson(value);
-  if (!Array.isArray(parsed)) return undefined;
-  const cartons = parsed.flatMap((entry) => {
-    if (!entry || typeof entry !== "object") return [];
-    const row = entry as { licensePlateNumber?: unknown; quantity?: unknown };
-    if (typeof row.licensePlateNumber !== "string" || !/^\d{8}$/.test(row.licensePlateNumber)) {
-      return [];
+  if (parsed == null) return { value: undefined, invalid: false };
+  if (!Array.isArray(parsed)) {
+    return { value: undefined, invalid: true, error: "Stored cartons are not an array." };
+  }
+  const overCap = parsed.length > 500;
+  const cartons: NonNullable<InventoryItem["cartons"]> = [];
+  let invalid = false;
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== "object") {
+      invalid = true;
+      continue;
     }
+    const row = entry as { licensePlateNumber?: unknown; quantity?: unknown };
     const quantity = Number(row.quantity);
-    if (!Number.isInteger(quantity) || quantity <= 0) return [];
-    return [{ licensePlateNumber: row.licensePlateNumber, quantity }];
-  });
-  return cartons.length > 0 ? cartons : undefined;
+    if (
+      typeof row.licensePlateNumber !== "string" ||
+      !/^\d{8}$/.test(row.licensePlateNumber) ||
+      !Number.isInteger(quantity) ||
+      quantity <= 0
+    ) {
+      invalid = true;
+      continue;
+    }
+    cartons.push({ licensePlateNumber: row.licensePlateNumber, quantity });
+  }
+  return {
+    value: cartons.length > 0 ? cartons : undefined,
+    invalid: invalid || overCap,
+    error: overCap
+      ? "Stored cartons exceed 500 entries."
+      : invalid
+        ? "One or more stored cartons failed validation."
+        : undefined,
+  };
 }
 
-function storedDivisionList(
-  value: unknown,
-): Array<"hyperscale" | "security"> | undefined {
+function storedCartons(value: unknown): InventoryItem["cartons"] {
+  return storedCartonsResult(value).value;
+}
+
+export function storedDivisionListResult(value: unknown): {
+  value: Array<"hyperscale" | "security"> | undefined;
+  invalid: boolean;
+} {
+  if (value == null) return { value: undefined, invalid: false };
   const parsed = storedJson(value);
-  if (!Array.isArray(parsed)) return undefined;
-  return parsed.filter(
+  if (!Array.isArray(parsed)) return { value: undefined, invalid: true };
+  const kept = parsed.filter(
     (entry): entry is "hyperscale" | "security" =>
       entry === "hyperscale" || entry === "security",
   );
+  return { value: kept, invalid: kept.length !== parsed.length };
 }
 
 function storedUuidList(value: unknown): string[] | undefined {
@@ -349,12 +446,21 @@ export function mapLicensePlateLedger(row: {
   reservations: unknown;
 } | null | undefined): LicensePlateLedger | undefined {
   if (!row) return undefined;
+  const nextOrdinal = Number(row.next_ordinal);
+  const safeOrdinal =
+    Number.isInteger(nextOrdinal) && nextOrdinal >= 0 ? nextOrdinal : 0;
   const parsed = LicensePlateLedgerSchema.safeParse({
-    nextOrdinal: Number(row.next_ordinal),
+    nextOrdinal: safeOrdinal,
     activeUsers: storedJson(row.active_users) ?? [],
     reservations: storedJson(row.reservations) ?? [],
   });
-  return parsed.success ? parsed.data : undefined;
+  if (parsed.success) return parsed.data;
+  console.error("Quarantined invalid license plate ledger reservations.");
+  return {
+    nextOrdinal: safeOrdinal,
+    activeUsers: [],
+    reservations: [],
+  };
 }
 
 export function mapContainer(row: {
@@ -423,7 +529,12 @@ export function mapUser(row: {
     division: storedDivision(row.division),
     siteId: row.site_id || undefined,
     allowedSiteIds: storedUuidList(row.allowed_site_ids),
-    allowedDivisions: storedDivisionList(row.allowed_divisions),
+    allowedDivisions: (() => {
+      const divisions = storedDivisionListResult(row.allowed_divisions);
+      if (!divisions.invalid) return divisions.value;
+      console.error("Quarantined invalid allowed_divisions.", { userId: row.id });
+      return [divisionForRole(row.role)];
+    })(),
     isActive: row.is_active,
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
@@ -551,6 +662,7 @@ export function mapItem(row: {
   length_meters?: number | string | null;
   last_moved_at: Date | string | null;
   updated_at: Date | string | null;
+  version?: number | string | null;
   division?: string | null;
   license_plate_id?: string | null;
   license_plate_number?: string | null;
@@ -610,6 +722,7 @@ export function mapItem(row: {
       : null,
     lastMovedAt: iso(row.last_moved_at),
     updatedAt: iso(row.updated_at),
+    version: row.version == null ? undefined : Number(row.version) || 1,
     cubeForced: row.cube_forced === true,
     zoneId: row.zone_id ?? null,
   };
@@ -636,7 +749,17 @@ export function mapTransaction(row: {
   notes: string | null;
   division?: string | null;
   cube_forced?: boolean | null;
+  site_id?: string | null;
+  site_id_corrected?: string | null;
+  actor_user_id?: string | null;
+  actor_kind?: string | null;
+  quantity_after_corrected?: number | null;
+  actor_kind_corrected?: string | null;
+  actor_user_id_corrected?: string | null;
+  inventory_item_id_corrected?: string | null;
 }): InventoryTransaction {
+  const actorKind = row.actor_kind_corrected ?? row.actor_kind;
+  const actorUserId = row.actor_user_id_corrected ?? row.actor_user_id;
   return {
     id: row.id,
     division: storedDivision(row.division),
@@ -645,12 +768,12 @@ export function mapTransaction(row: {
     sku: row.sku,
     upc: row.upc ?? undefined,
     batch: row.batch,
-    inventoryItemId: row.inventory_item_id,
+    inventoryItemId: row.inventory_item_id_corrected ?? row.inventory_item_id,
     locationId: row.location_id,
     destinationLocationId: row.destination_location_id,
     quantityDelta: row.quantity_delta,
     quantityBefore: row.quantity_before ?? undefined,
-    quantityAfter: row.quantity_after ?? undefined,
+    quantityAfter: row.quantity_after_corrected ?? row.quantity_after ?? undefined,
     reason: row.reason ?? undefined,
     referenceType: row.reference_type ?? undefined,
     referenceId: row.reference_id ?? undefined,
@@ -658,6 +781,9 @@ export function mapTransaction(row: {
     createdBy: row.created_by ?? undefined,
     notes: row.notes ?? undefined,
     cubeForced: row.cube_forced === true,
+    siteId: row.site_id ?? row.site_id_corrected ?? null,
+    actorUserId: actorUserId ?? null,
+    actorKind: actorKind === "user" || actorKind === "system" ? actorKind : undefined,
   };
 }
 
@@ -689,16 +815,26 @@ export function mapPhoto(row: {
   };
 }
 
-function parseBuyerLines(raw: unknown): PurchaseOrder["lines"] {
-  if (raw == null) return undefined;
+export function parseBuyerLinesResult(raw: unknown): StoredJsonParse<PurchaseOrder["lines"]> {
+  if (raw == null) return { value: undefined, invalid: false };
   const parsed = BuyerPoLineSchema.array().safeParse(raw);
-  return parsed.success ? parsed.data : [];
+  if (parsed.success) return { value: parsed.data, invalid: false };
+  return { value: [], invalid: true, error: "Stored purchase-order lines failed validation." };
+}
+
+function parseBuyerLines(raw: unknown): PurchaseOrder["lines"] {
+  return parseBuyerLinesResult(raw).value;
+}
+
+export function parseDeliveryResult(raw: unknown): StoredJsonParse<ShippingOrder["delivery"]> {
+  if (raw == null) return { value: undefined, invalid: false };
+  const parsed = DeliveryRecordSchema.safeParse(raw);
+  if (parsed.success) return { value: parsed.data, invalid: false };
+  return { value: undefined, invalid: true, error: "Stored delivery record failed validation." };
 }
 
 function parseDelivery(raw: unknown): ShippingOrder["delivery"] {
-  if (raw == null) return undefined;
-  const parsed = DeliveryRecordSchema.safeParse(raw);
-  return parsed.success ? parsed.data : undefined;
+  return parseDeliveryResult(raw).value;
 }
 
 export function mapPurchaseOrder(row: {
@@ -754,7 +890,7 @@ export function mapReceivingOrder(row: {
   carrier_inbound: string;
   receiver_name: string;
   load_pallet_count: number;
-  status: ReceivingOrder["status"];
+  status: string;
   is_partialed: boolean;
   partialed_at: Date | string | null;
   partialed_by: string | null;
@@ -771,6 +907,15 @@ export function mapReceivingOrder(row: {
   backorder_lines?: unknown;
 }): ReceivingOrder {
   const intake = row.intake === "expected" || row.intake === "dock" ? row.intake : undefined;
+  const pallets = parseStoredPalletsResult(row.pallets);
+  const backorderLines = parseBackorderLinesResult(row.backorder_lines);
+  if (pallets.invalid || backorderLines.invalid) {
+    console.error("Quarantined invalid receiving JSON.", {
+      orderId: row.id,
+      pallets: pallets.error,
+      backorderLines: backorderLines.error,
+    });
+  }
   return {
     id: row.id,
     division: storedDivision(row.division),
@@ -781,16 +926,17 @@ export function mapReceivingOrder(row: {
     carrierInbound: row.carrier_inbound,
     receiverName: row.receiver_name,
     loadPalletCount: row.load_pallet_count,
-    status: row.status,
+    status: receivingStatusOrDraft(row.status),
+    statusNeedsReview: !RECEIVING_STATUSES.has(row.status),
     intake,
-    backorderLines: parseBackorderLines(row.backorder_lines),
+    backorderLines: backorderLines.value ?? [],
     isPartialed: row.is_partialed,
     partialedAt: iso(row.partialed_at),
     partialedBy: row.partialed_by ?? undefined,
     reopenedAt: iso(row.reopened_at),
     reopenedBy: row.reopened_by ?? undefined,
     workingPalletId: row.working_pallet_id,
-    pallets: parseStoredPallets(row.pallets),
+    pallets: pallets.value,
     notes: row.notes ?? undefined,
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
@@ -798,9 +944,14 @@ export function mapReceivingOrder(row: {
   };
 }
 
-function parseDocumentLines(raw: unknown): PurchaseDocument["lines"] {
+export function parseDocumentLinesResult(raw: unknown): StoredJsonParse<PurchaseDocument["lines"]> {
   const parsed = PurchaseDocumentLineSchema.array().safeParse(raw ?? []);
-  return parsed.success ? parsed.data : [];
+  if (parsed.success) return { value: parsed.data, invalid: false };
+  return { value: [], invalid: true, error: "Stored purchase-document lines failed validation." };
+}
+
+function parseDocumentLines(raw: unknown): PurchaseDocument["lines"] {
+  return parseDocumentLinesResult(raw).value;
 }
 
 export function mapPurchaseDocument(row: {
@@ -852,7 +1003,7 @@ export function mapShippingOrder(row: {
   load_pallet_count: number;
   waiting_on_items: boolean;
   items_in_jeopardy: string[];
-  status: ShippingOrder["status"];
+  status: string;
   pallets: unknown;
   notes: string | null;
   delivery?: unknown;
@@ -861,6 +1012,13 @@ export function mapShippingOrder(row: {
   created_by: string | null;
   division?: string | null;
 }): ShippingOrder {
+  const pallets = parseStoredPalletsResult(row.pallets);
+  if (pallets.invalid) {
+    console.error("Quarantined invalid shipping JSON.", {
+      orderId: row.id,
+      pallets: pallets.error,
+    });
+  }
   return {
     id: row.id,
     division: storedDivision(row.division),
@@ -872,8 +1030,9 @@ export function mapShippingOrder(row: {
     loadPalletCount: row.load_pallet_count,
     waitingOnItems: row.waiting_on_items,
     itemsInJeopardy: row.items_in_jeopardy ?? [],
-    status: row.status,
-    pallets: parseStoredPallets(row.pallets),
+    status: shippingStatusOrDraft(row.status),
+    statusNeedsReview: !SHIPPING_STATUSES.has(row.status),
+    pallets: pallets.value,
     notes: row.notes ?? undefined,
     delivery: parseDelivery(row.delivery),
     createdAt: iso(row.created_at),

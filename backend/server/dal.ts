@@ -13,6 +13,7 @@ import {
 import { restoreSessionAccount } from "@/lib/auth/session-account";
 import { SESSION_COOKIE, verifySessionToken } from "@/lib/auth/token";
 import type { PublicUser } from "@/lib/inventory-schema";
+import { runWithActor } from "@/lib/inventory/actor";
 
 export { toPublicUser } from "@/lib/validation/user-security";
 
@@ -30,6 +31,28 @@ export async function requireUser(): Promise<PublicUser> {
     redirect("/login");
   }
   return user;
+}
+
+export function runAsUser<T>(user: PublicUser, work: () => T): T {
+  return runWithActor(
+    { kind: "user", userId: user.id, displayName: user.name },
+    work,
+  );
+}
+
+/** Run work as the signed-in user, or as the system actor when no session is present. */
+export async function runWithSessionActor<T>(work: () => Promise<T>): Promise<T> {
+  let user: PublicUser | null = null;
+  try {
+    user = await getSessionUser();
+  } catch {
+    user = null;
+  }
+  if (!user) return work();
+  return runWithActor(
+    { kind: "user", userId: user.id, displayName: user.name },
+    work,
+  );
 }
 
 export async function requirePermission(
@@ -78,5 +101,12 @@ export function withCreatedBy(
     rawData && typeof rawData === "object" && !Array.isArray(rawData)
       ? (rawData as Record<string, unknown>)
       : {};
-  return { ...base, createdBy: user.name, passwordHash: undefined, password: undefined };
+  return {
+    ...base,
+    createdBy: user.name,
+    actorUserId: user.id,
+    actorKind: "user",
+    passwordHash: undefined,
+    password: undefined,
+  };
 }

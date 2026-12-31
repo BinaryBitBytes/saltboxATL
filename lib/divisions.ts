@@ -197,6 +197,20 @@ function replaceDivision<T extends { division?: unknown }>(
   return [...kept, ...updated];
 }
 
+/** Union stock-log rows by id so a scoped working copy cannot drop history. */
+function mergeDivisionLog<T extends { id: string; division?: unknown }>(
+  current: readonly T[] | undefined,
+  next: readonly T[] | undefined,
+  division: Division,
+): T[] {
+  const merged = new Map<string, T>();
+  for (const record of current ?? []) merged.set(record.id, record);
+  for (const record of next ?? []) {
+    merged.set(record.id, { ...record, division });
+  }
+  return [...merged.values()];
+}
+
 /**
  * Write the active division's slice back into the full system.
  * Records from the other division are left in place.
@@ -229,7 +243,7 @@ export function mergeDivision(
     full.licensePlateLedger = scoped.licensePlateLedger;
   }
   full.containers = replaceDivision(full.containers, scoped.containers, division);
-  full.transactions = replaceDivision(full.transactions, scoped.transactions, division);
+  full.transactions = mergeDivisionLog(full.transactions, scoped.transactions, division);
   full.photos = replaceDivision(full.photos, scoped.photos, division);
   full.itemCubes = replaceDivision(full.itemCubes, scoped.itemCubes, division);
   full.siteTransfers = replaceDivision(full.siteTransfers, scoped.siteTransfers, division);

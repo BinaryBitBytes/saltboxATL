@@ -18,6 +18,7 @@ import { formatTrailerCode, parseTrailerCode } from "@/lib/locations/nomenclatur
 import { openLocationHold, pickAllocatedQuantity, reservedSlotMessage } from "@/lib/allocation/workflow";
 import { reservedQuantity } from "@/lib/orders/availability";
 import { locationSiteId } from "@/lib/sites/database";
+import { syncCartonsToQuantity } from "@/lib/inventory/bin-container";
 import { routeTransferQuantity, type TransferRouteSlot } from "@/lib/transfers/route";
 import {
   lineOpenQuantity,
@@ -90,10 +91,11 @@ function upsertTrailer(
   status: "departed" | "arrived",
 ): void {
   const existing = (system.trailers ?? []).find(
-    (trailer) => trailer.siteId === siteId && trailer.code === code,
+    (trailer) => trailer.code === code && divisionOf(trailer) === division,
   );
   if (existing) {
     existing.status = status;
+    existing.siteId = siteId;
     return;
   }
   system.trailers = [
@@ -273,6 +275,7 @@ export function loadFacilityTransfer(
   source.quantity -= input.quantity;
   source.lastMovedAt = input.now;
   source.updatedAt = input.now;
+  syncCartonsToQuantity(source, undefined, () => allocateLicensePlate(system, input.loadedBy).number);
   const change: StockChange = {
     inventoryItemId: source.id,
     sku: source.sku,
@@ -448,7 +451,10 @@ export function receiveFacilityTransfer(
       const stored = system.inventoryItems.find(
         (item) => item.id === added.change.inventoryItemId,
       );
-      if (stored) stampPlate(stored, plate, division);
+      if (stored) {
+        stampPlate(stored, plate, division);
+        syncCartonsToQuantity(stored, undefined, () => allocateLicensePlate(system, input.receivedBy).number);
+      }
       plan.line.routes = [
         ...plan.line.routes,
         {

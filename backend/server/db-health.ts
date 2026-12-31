@@ -66,9 +66,13 @@ export async function checkDatabaseHealth(): Promise<HealthResult> {
       const version = await client.query<{ server_version: string }>(
         "SHOW server_version",
       );
-      const migrations = await client.query<{ n: number }>(
-        "SELECT count(*)::int AS n FROM schema_migrations",
+      const migrations = await client.query<{ id: string }>(
+        "SELECT id FROM schema_migrations",
       );
+      const appliedIds = new Set(migrations.rows.map((row) => row.id));
+      const migrationsApplied = MIGRATIONS.filter((migration) =>
+        appliedIds.has(migration.id),
+      ).length;
       const tlsActive = await readTlsActive(client);
       const now = await client.query<{ now: string }>("SELECT now()::text AS now");
       await client.query("COMMIT");
@@ -80,7 +84,7 @@ export async function checkDatabaseHealth(): Promise<HealthResult> {
           database: "connected",
           ok: true,
           latencyMs,
-          migrationsApplied: migrations.rows[0]?.n ?? 0,
+          migrationsApplied,
           migrationsExpected: MIGRATIONS.length,
           postgresVersion: version.rows[0]?.server_version,
           tlsActive,
@@ -95,14 +99,18 @@ export async function checkDatabaseHealth(): Promise<HealthResult> {
     }
   } catch (error) {
     console.error("PostgreSQL health check failed.", error);
+    const message = error instanceof Error ? error.message : "";
+    const pending = message.startsWith("Pending migrations require npm run db:migrate:");
     return {
       statusCode: 503,
       body: {
         status: "degraded",
         storage: "postgres",
-        database: "disconnected",
+        database: pending ? "connected" : "disconnected",
         ok: false,
-        error: SAFE_HEALTH_ERROR,
+        error: pending
+          ? "Database migrations are pending. Run npm run db:migrate."
+          : SAFE_HEALTH_ERROR,
       },
     };
   }

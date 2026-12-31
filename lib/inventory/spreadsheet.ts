@@ -73,6 +73,7 @@ export type SpreadsheetImportChange = {
   manufacturer?: string;
   color?: string | null;
   fiber?: FiberItem | null;
+  licensePlateNumber?: string;
   action: "create" | "update" | "unchanged";
 };
 
@@ -214,8 +215,7 @@ function plateCell(cells: string[], index: number): string | undefined {
   if (index < 0) return undefined;
   const value = cells[index]?.trim() ?? "";
   if (!value) return undefined;
-  const digits = /^LP(\d{8})$/i.exec(value)?.[1] ?? value;
-  return /^\d{8}$/.test(digits) ? digits : undefined;
+  return value;
 }
 
 function cubeByLocation(
@@ -297,7 +297,10 @@ export function planInventoryImport(input: {
       ? quantityAfter === 0
         ? "unchanged"
         : "create"
-      : quantityDelta === 0 && !attributesDiffer
+      : quantityDelta === 0 &&
+          !attributesDiffer &&
+          (!parsed.licensePlateNumber ||
+            parsed.licensePlateNumber === existing?.licensePlateNumber)
         ? "unchanged"
         : "update";
 
@@ -340,6 +343,7 @@ export function planInventoryImport(input: {
       manufacturer: parsed.manufacturer,
       color: parsed.color,
       fiber: parsed.fiber,
+      licensePlateNumber: parsed.licensePlateNumber,
       action,
     });
   }
@@ -428,6 +432,7 @@ function validateImportRow(
       batch: string | null;
       quantity: number;
       location: Location;
+      licensePlateNumber?: string;
     }
   | { error: string } {
   if (!row.sku) return { error: "SKU is required." };
@@ -485,6 +490,15 @@ function validateImportRow(
 
   const attributes = parseLineAttributes(row);
   if ("error" in attributes) return { error: attributes.error };
+
+  let licensePlateNumber: string | undefined;
+  if (row.licensePlateNumber) {
+    const digits = /^LP(\d{8})$/i.exec(row.licensePlateNumber)?.[1] ?? row.licensePlateNumber;
+    if (!/^\d{8}$/.test(digits)) {
+      return { error: "License plate numbers are 8 digits." };
+    }
+    licensePlateNumber = digits;
+  }
 
   const locationCodeParsed = LocationCodeSchema.safeParse(row.locationCode);
   if (!locationCodeParsed.success) {
@@ -547,6 +561,7 @@ function validateImportRow(
     batch,
     quantity,
     location,
+    licensePlateNumber,
   };
 }
 

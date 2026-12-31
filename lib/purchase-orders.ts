@@ -3,13 +3,14 @@ import type {
   ExpectationStatus,
   PurchaseOrder,
 } from "@/lib/inventory-schema";
+import { purchaseOrderNumbersMatch } from "@/lib/inventory/normalize";
 
 export function findPurchaseOrder(
   purchaseOrders: PurchaseOrder[],
   purchaseOrderNumber: string,
 ): PurchaseOrder | undefined {
-  return purchaseOrders.find(
-    (order) => order.purchaseOrderNumber === purchaseOrderNumber,
+  return purchaseOrders.find((order) =>
+    purchaseOrderNumbersMatch(order.purchaseOrderNumber, purchaseOrderNumber),
   );
 }
 

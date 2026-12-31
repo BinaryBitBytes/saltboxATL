@@ -223,13 +223,19 @@ export const PutawayLocationInputSchema = z.object({
 });
 export type PutawayLocationInput = z.infer<typeof PutawayLocationInputSchema>;
 
-export const ReceivingOrderStatusSchema = z.enum([
+const RECEIVING_STATUSES = [
   "draft",
   "in-progress",
   "received",
   "completed",
   "cancelled",
+] as const;
+
+export const ReceivingOrderStatusSchema = z.union([
+  z.enum(RECEIVING_STATUSES),
+  z.string().trim().min(1).max(64),
 ]);
+export const ReceivingOrderStatusWriteSchema = z.enum(RECEIVING_STATUSES);
 export type ReceivingOrderStatus = z.infer<typeof ReceivingOrderStatusSchema>;
 
 export function isReceivingEditable(status: ReceivingOrderStatus): boolean {
@@ -461,6 +467,7 @@ export const ReceivingOrderSchema = z.object({
   receiverName: NonEmptyStringSchema,
   loadPalletCount: z.coerce.number().int().min(0),
   status: ReceivingOrderStatusSchema.default("draft"),
+  statusNeedsReview: z.boolean().optional(),
   /** draft + expected is an inbound load imported from an invoice, not yet checked in. */
   intake: z.enum(["dock", "expected"]).optional(),
   /** Cases the vendor did not ship. Empty when receiving closed the full order. */
@@ -513,13 +520,19 @@ export const ReopenReceivingInputSchema = z
   .strict();
 export type ReopenReceivingInput = z.infer<typeof ReopenReceivingInputSchema>;
 
-export const ShippingOrderStatusSchema = z.enum([
+const SHIPPING_STATUSES = [
   "draft",
   "picking",
   "packed",
   "shipped",
   "cancelled",
+] as const;
+
+export const ShippingOrderStatusSchema = z.union([
+  z.enum(SHIPPING_STATUSES),
+  z.string().trim().min(1).max(64),
 ]);
+export const ShippingOrderStatusWriteSchema = z.enum(SHIPPING_STATUSES);
 export type ShippingOrderStatus = z.infer<typeof ShippingOrderStatusSchema>;
 
 export const ShippingPickSchema = z.object({
@@ -564,6 +577,7 @@ export const ShippingOrderSchema = z.object({
   waitingOnItems: z.boolean().default(false),
   itemsInJeopardy: z.array(z.string()).default([]),
   status: ShippingOrderStatusSchema.default("draft"),
+  statusNeedsReview: z.boolean().optional(),
   pallets: z.array(PalletSchema).default([]),
   notes: OptionalNotesSchema,
   delivery: DeliveryRecordSchema.optional(),
@@ -624,7 +638,16 @@ export const InventoryItemSchema = z.object({
   division: DivisionSchema.optional(),
   sku: SkuSchema,
   upc: UpcSchema.optional(),
-  batch: z.string().nullable().default(null),
+  batch: z
+    .string()
+    .nullable()
+    .default(null)
+    .transform((value) => {
+      if (value == null) return null;
+      const trimmed = value.trim();
+      return trimmed ? trimmed : null;
+    }),
+  version: z.number().int().positive().optional(),
   locationId: UuidSchema,
   licensePlateId: UuidSchema.nullable().optional(),
   licensePlateNumber: LicensePlateNumberSchema.nullable().optional(),
@@ -637,7 +660,6 @@ export const InventoryItemSchema = z.object({
         quantity: z.number().int().positive(),
       }),
     )
-    .max(500)
     .optional(),
   containerId: UuidSchema.nullable().optional(),
   quantity: NonNegativeCountSchema,
@@ -719,6 +741,9 @@ export const InventoryTransactionSchema = z.object({
   createdBy: z.string().optional(),
   notes: OptionalNotesSchema,
   cubeForced: z.boolean().optional(),
+  siteId: UuidSchema.nullable().optional(),
+  actorUserId: UuidSchema.nullable().optional(),
+  actorKind: z.enum(["user", "system"]).optional(),
 });
 export type InventoryTransaction = z.infer<typeof InventoryTransactionSchema>;
 
@@ -799,6 +824,7 @@ export const CreateAdjustmentInputSchema = z.object({
   moveDamagedToLocationId: UuidSchema.optional(),
   confirmLargeInput: z.boolean().optional().default(false),
   confirmationQuantity: z.coerce.number().int().optional(),
+  version: z.coerce.number().int().positive().optional(),
 });
 export type CreateAdjustmentInput = z.infer<typeof CreateAdjustmentInputSchema>;
 
@@ -1656,6 +1682,7 @@ export const InventorySystemSchema = z.object({
   siteTransfers: z.array(SiteTransferSchema).optional(),
   facilityTransfers: z.array(FacilityTransferSchema).optional(),
   allocations: z.array(InventoryAllocationSchema).optional(),
+  storeVersion: z.number().int().nonnegative().optional(),
 });
 export type InventorySystem = z.infer<typeof InventorySystemSchema>;
 

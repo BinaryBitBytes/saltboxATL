@@ -95,6 +95,10 @@ export async function resolveViewerSite(): Promise<ViewerSite> {
     };
   } catch (error) {
     unstable_rethrow(error);
+    const message = error instanceof Error ? error.message : "";
+    if (/lock|timed out|timeout|canceling statement/i.test(message)) {
+      throw error instanceof Error ? error : new Error("Timed out waiting for the inventory lock.");
+    }
     return fallbackSite();
   }
 }

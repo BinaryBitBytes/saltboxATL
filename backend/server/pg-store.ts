@@ -3,19 +3,13 @@ import { InventorySystemSchema, type InventorySystem } from "@/lib/inventory-sch
 import { ensureDemoUsers, ensureSystemDefaults } from "@/backend/server/seed";
 import { withInventoryLock } from "@/backend/server/db";
 import { readAssembledSystem } from "@/backend/server/site-files";
-import { asDivision, divisionForRole } from "@/lib/divisions";
 import {
   ALLOCATION_SQL_COLUMNS,
   FACILITY_TRANSFER_SQL_COLUMNS,
   SITE_TRANSFER_SQL_COLUMNS,
 } from "@/lib/db/persisted-columns";
-import {
-  applySiteDocuments,
-  parseSiteDatabase,
-  partitionSiteDatabases,
-  siteDatabaseName,
-} from "@/lib/sites/database";
-import { licensePlateRegistryRows } from "@/lib/license-plate/query";
+import { saveSystemDiff } from "@/backend/server/pg-save";
+import { STOCK_LOG_READ_LIMIT } from "@/lib/inventory/stock-log";
 import {
   assembleSystem,
   mapAisle,
@@ -44,17 +38,26 @@ import {
   mapZone,
 } from "@/backend/server/pg-mapper";
 
+export type StockLogScope = {
+  division?: string;
+  siteId?: string | null;
+  includeUnscoped?: boolean;
+};
+
 export async function loadSystem(
   client: PoolClient,
-  options: { overlaySiteDatabases?: boolean } = {},
+  options: {
+    overlaySiteDatabases?: boolean;
+    transactionLimit?: number | null;
+    logScope?: StockLogScope;
+  } = {},
 ): Promise<InventorySystem> {
   const rooms = await client.query("SELECT * FROM rooms ORDER BY name");
   const locations = await client.query("SELECT * FROM locations ORDER BY code");
   const users = await client.query("SELECT * FROM users ORDER BY email");
   const items = await client.query("SELECT * FROM inventory_items ORDER BY sku, batch, id");
-  const transactions = await client.query(
-    "SELECT * FROM inventory_transactions ORDER BY occurred_at, id",
-  );
+  const transactionLimit = options.transactionLimit;
+  const transactions = await loadStockLog(client, transactionLimit, options.logScope);
   const photos = await client.query("SELECT * FROM photos ORDER BY created_at, id");
   const purchaseOrders = await client.query(
     "SELECT * FROM purchase_orders ORDER BY generated_at, id",
@@ -83,6 +86,9 @@ export async function loadSystem(
   const ledger = await client.query(
     "SELECT next_ordinal, active_users, reservations FROM license_plate_ledger WHERE id = 1",
   );
+
+  // Reads stay read-only. Mappers recover invalid nested JSON in memory.
+  // The next save quarantines the original payload.
 
   const system = InventorySystemSchema.parse(
     assembleSystem({
@@ -124,15 +130,8 @@ export async function loadSystem(
   if (options.overlaySiteDatabases === false) {
     return system;
   }
-  const payloads = await client.query("SELECT payload FROM site_databases");
-  if ((payloads.rowCount ?? 0) > 0) {
-    const documents = payloads.rows.map((row) => parseSiteDatabase(row.payload));
-    const overlaid = applySiteDocuments(system, documents);
-    overlaid.siteTransfers = system.siteTransfers;
-    overlaid.facilityTransfers = system.facilityTransfers;
-    overlaid.allocations = system.allocations;
-    return overlaid;
-  }
+  // Normalized tables are the source of truth. Site payloads are a projection
+  // rebuilt on save, so a stale payload cannot hide a direct table update.
   return system;
 }
 
@@ -144,577 +143,14 @@ export async function saveSystem(
   client: PoolClient,
   system: InventorySystem,
 ): Promise<void> {
-  await client.query("DELETE FROM inventory_allocations");
-  await client.query("DELETE FROM facility_transfers");
-  await client.query("DELETE FROM site_transfers");
-  await client.query("DELETE FROM site_databases");
-  await client.query("DELETE FROM inventory_transactions");
-  await client.query("DELETE FROM photos");
-  await client.query("DELETE FROM inventory_items");
-  await client.query("DELETE FROM receiving_orders");
-  await client.query("DELETE FROM customer_orders");
-  await client.query("DELETE FROM shipping_orders");
-  await client.query("DELETE FROM purchase_documents");
-  await client.query("DELETE FROM purchase_orders");
-  await client.query("DELETE FROM item_cubes");
-  await client.query("DELETE FROM license_plate_registry");
-  await client.query("DELETE FROM license_plate_ledger");
-  await client.query("DELETE FROM containers");
-  await client.query("DELETE FROM license_plates");
-  await client.query("DELETE FROM locations");
-  await client.query("DELETE FROM bays");
-  await client.query("DELETE FROM aisles");
-  await client.query("DELETE FROM zones");
-  await client.query("DELETE FROM buildings");
-  await client.query("DELETE FROM trailers");
-  await client.query("DELETE FROM sites");
-  await client.query("DELETE FROM rooms");
-  await client.query("DELETE FROM users");
-
-  for (const room of system.rooms) {
-    await client.query(
-      "INSERT INTO rooms (id, name, description, division) VALUES ($1, $2, $3, $4)",
-      [room.id, room.name, room.description ?? null, asDivision(room.division)],
-    );
-  }
-  for (const site of system.sites) {
-    await client.query(
-      `INSERT INTO sites (id, division, codename, state, city, name, database_name)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [
-        site.id,
-        asDivision(site.division),
-        site.codename,
-        site.state,
-        site.city,
-        site.name,
-        site.databaseName ?? siteDatabaseName(site),
-      ],
-    );
-  }
-  for (const building of system.buildings) {
-    await client.query(
-      `INSERT INTO buildings (id, division, site_id, number, room_id)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [
-        building.id,
-        asDivision(building.division),
-        building.siteId,
-        building.number,
-        building.roomId,
-      ],
-    );
-  }
-  for (const zone of system.zones) {
-    await client.query(
-      `INSERT INTO zones (
-         id, division, building_id, letter, item_type, cube_size, project_id, po_number,
-         inbound_velocity, outbound_velocity
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      [
-        zone.id,
-        asDivision(zone.division),
-        zone.buildingId,
-        zone.letter,
-        zone.itemType,
-        zone.cubeSize,
-        zone.projectId,
-        zone.poNumber,
-        zone.inboundVelocity,
-        zone.outboundVelocity,
-      ],
-    );
-  }
-  for (const aisle of system.aisles) {
-    await client.query(
-      `INSERT INTO aisles (id, division, zone_id, number) VALUES ($1, $2, $3, $4)`,
-      [aisle.id, asDivision(aisle.division), aisle.zoneId, aisle.number],
-    );
-  }
-  for (const bay of system.bays) {
-    await client.query(
-      `INSERT INTO bays (id, division, aisle_id, number, cube_budget_cubic_inches)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [
-        bay.id,
-        asDivision(bay.division),
-        bay.aisleId,
-        bay.number,
-        bay.cubeBudgetCubicInches,
-      ],
-    );
-  }
-  for (const trailer of system.trailers) {
-    await client.query(
-      `INSERT INTO trailers (id, division, site_id, code, status)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [
-        trailer.id,
-        asDivision(trailer.division),
-        trailer.siteId,
-        trailer.code,
-        trailer.status,
-      ],
-    );
-  }
-  for (const location of system.locations) {
-    await client.query(
-      `INSERT INTO locations (
-         id, code, room_id, description, is_active, storage_class, cube_capacity_cubic_inches,
-         division, bay_id, slot_kind, height, position, side, site_id
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
-      [
-        location.id,
-        location.code,
-        location.roomId,
-        location.description ?? null,
-        location.isActive,
-        location.storageClass,
-        location.cubeCapacityCubicInches,
-        asDivision(location.division),
-        location.bayId ?? null,
-        location.slotKind ?? null,
-        location.height ?? null,
-        location.position ?? null,
-        location.side ?? null,
-        location.siteId ?? null,
-      ],
-    );
-  }
-  for (const plate of system.licensePlates) {
-    await client.query(
-      `INSERT INTO license_plates (id, division, code, location_id, trailer_id)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [
-        plate.id,
-        asDivision(plate.division),
-        plate.code,
-        plate.locationId,
-        plate.trailerId,
-      ],
-    );
-  }
-  for (const container of system.containers) {
-    await client.query(
-      `INSERT INTO containers (id, division, license_plate_id, code)
-       VALUES ($1, $2, $3, $4)`,
-      [
-        container.id,
-        asDivision(container.division),
-        container.licensePlateId,
-        container.code,
-      ],
-    );
-  }
-  for (const user of system.users) {
-    await client.query(
-      `INSERT INTO users (
-         id, name, username, email, password_hash, role, is_active,
-         created_at, updated_at, created_by, division, site_id, allowed_site_ids,
-         allowed_divisions
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14::jsonb)`,
-      [
-        user.id,
-        user.name,
-        user.username,
-        user.email,
-        user.passwordHash,
-        user.role,
-        user.isActive,
-        user.createdAt ?? null,
-        user.updatedAt ?? null,
-        user.createdBy ?? null,
-        user.division === "security" || user.division === "hyperscale"
-          ? user.division
-          : divisionForRole(user.role),
-        user.siteId ?? null,
-        user.allowedSiteIds == null ? null : JSON.stringify(user.allowedSiteIds),
-        user.allowedDivisions == null ? null : JSON.stringify(user.allowedDivisions),
-      ],
-    );
-  }
-  for (const item of system.inventoryItems) {
-    await client.query(
-      `INSERT INTO inventory_items (
-         id, sku, upc, batch, location_id, quantity, description,
-         manufacturer, color, is_fiber, connection_type, strand_count, length_meters,
-         last_moved_at, updated_at, division, license_plate_id, container_id,
-         license_plate_number, po_number, job_id_number, cartons, cube_forced, zone_id
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)`,
-      [
-        item.id,
-        item.sku,
-        item.upc ?? null,
-        item.batch,
-        item.locationId,
-        item.quantity,
-        item.description ?? null,
-        item.manufacturer ?? "",
-        item.color ?? null,
-        item.fiber?.isFiber ?? false,
-        item.fiber?.connectionType ?? null,
-        item.fiber?.strandCount ?? null,
-        item.fiber?.lengthMeters ?? null,
-        item.lastMovedAt ?? null,
-        item.updatedAt ?? null,
-        asDivision(item.division),
-        item.licensePlateId ?? null,
-        item.containerId ?? null,
-        item.licensePlateNumber ?? null,
-        item.poNumber ?? null,
-        item.jobIdNumber ?? null,
-        JSON.stringify(item.cartons ?? []),
-        item.cubeForced === true,
-        item.zoneId ?? null,
-      ],
-    );
-  }
-  for (const txn of system.transactions) {
-    await client.query(
-      `INSERT INTO inventory_transactions (
-         id, type, occurred_at, sku, upc, batch, inventory_item_id, location_id,
-         destination_location_id, quantity_delta, quantity_before, quantity_after,
-         reason, reference_type, reference_id, scanned_code, created_by, notes, division,
-         cube_forced
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20
-       )`,
-      [
-        txn.id,
-        txn.type,
-        txn.occurredAt,
-        txn.sku,
-        txn.upc ?? null,
-        txn.batch,
-        txn.inventoryItemId,
-        txn.locationId,
-        txn.destinationLocationId,
-        txn.quantityDelta,
-        txn.quantityBefore ?? null,
-        txn.quantityAfter ?? null,
-        txn.reason ?? null,
-        txn.referenceType ?? null,
-        txn.referenceId ?? null,
-        txn.scannedCode ?? null,
-        txn.createdBy ?? null,
-        txn.notes ?? null,
-        asDivision(txn.division),
-        txn.cubeForced === true,
-      ],
-    );
-  }
-  for (const photo of system.photos) {
-    await client.query(
-      `INSERT INTO photos (
-         id, owner_type, owner_id, document_kind, original_name, mime_type,
-         size, caption, created_at, created_by, division
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-      [
-        photo.id,
-        photo.ownerType,
-        photo.ownerId,
-        photo.documentKind,
-        photo.originalName,
-        photo.mimeType,
-        photo.size,
-        photo.caption ?? null,
-        photo.createdAt,
-        photo.createdBy ?? null,
-        asDivision(photo.division),
-      ],
-    );
-  }
-  for (const order of system.purchaseOrders) {
-    await client.query(
-      `INSERT INTO purchase_orders (
-         id, purchase_order_number, generated_at, created_at, job_id_number,
-         project_id, vendor, carrier, expected_arrival_at, buyer_name,
-         expectation_notes, expectation_status, expected_pallet_count, lines,
-         uploaded_by, source, division
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
-       )`,
-      [
-        order.id,
-        order.purchaseOrderNumber,
-        order.generatedAt,
-        order.createdAt ?? null,
-        order.jobIdNumber ?? null,
-        order.projectId ?? null,
-        order.vendor ?? null,
-        order.carrier ?? null,
-        order.expectedArrivalAt ?? null,
-        order.buyerName ?? null,
-        order.expectationNotes ?? null,
-        order.expectationStatus ?? null,
-        order.expectedPalletCount ?? null,
-        JSON.stringify(order.lines ?? []),
-        order.uploadedBy ?? null,
-        order.source ?? null,
-        asDivision(order.division),
-      ],
-    );
-  }
-  for (const order of system.receivingOrders) {
-    await client.query(
-      `INSERT INTO receiving_orders (
-         id, po_number, received_at, vendor, order_number, carrier_inbound,
-         receiver_name, load_pallet_count, status, is_partialed, partialed_at,
-         partialed_by, reopened_at, reopened_by, working_pallet_id, pallets,
-         notes, created_at, updated_at, created_by, division, intake,
-         backorder_lines
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-         $17, $18, $19, $20, $21, $22, $23
-       )`,
-      [
-        order.id,
-        order.poNumber,
-        order.receivedAt,
-        order.vendor,
-        order.orderNumber,
-        order.carrierInbound,
-        order.receiverName,
-        order.loadPalletCount,
-        order.status,
-        order.isPartialed,
-        order.partialedAt ?? null,
-        order.partialedBy ?? null,
-        order.reopenedAt ?? null,
-        order.reopenedBy ?? null,
-        order.workingPalletId,
-        JSON.stringify(order.pallets ?? []),
-        order.notes ?? null,
-        order.createdAt ?? null,
-        order.updatedAt ?? null,
-        order.createdBy ?? null,
-        asDivision(order.division),
-        order.intake ?? null,
-        JSON.stringify(order.backorderLines ?? []),
-      ],
-    );
-  }
-  for (const document of system.purchaseDocuments ?? []) {
-    await client.query(
-      `INSERT INTO purchase_documents (
-         id, purchase_order_number, kind, original_name, mime_type, size,
-         prices_redacted, recognition_source, recognition_note, job_id_number,
-         lines, inbound_load_id, created_at, created_by, division
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
-       )`,
-      [
-        document.id,
-        document.purchaseOrderNumber,
-        document.kind,
-        document.originalName,
-        document.mimeType,
-        document.size,
-        document.pricesRedacted,
-        document.recognitionSource,
-        document.recognitionNote ?? null,
-        document.jobIdNumber ?? null,
-        JSON.stringify(document.lines ?? []),
-        document.inboundLoadId ?? null,
-        document.createdAt,
-        document.createdBy ?? null,
-        asDivision(document.division),
-      ],
-    );
-  }
-  for (const order of system.shippingOrders) {
-    await client.query(
-      `INSERT INTO shipping_orders (
-         id, shipped_at, customer, shipment_number, carrier_outbound, shipper_name,
-         load_pallet_count, waiting_on_items, items_in_jeopardy, status, pallets,
-         notes, delivery, created_at, updated_at, created_by, division
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
-       )`,
-      [
-        order.id,
-        order.shippedAt,
-        order.customer,
-        order.shipmentNumber,
-        order.carrierOutbound,
-        order.shipperName,
-        order.loadPalletCount,
-        order.waitingOnItems,
-        JSON.stringify(order.itemsInJeopardy ?? []),
-        order.status,
-        JSON.stringify(order.pallets ?? []),
-        order.notes ?? null,
-        order.delivery ? JSON.stringify(order.delivery) : null,
-        order.createdAt ?? null,
-        order.updatedAt ?? null,
-        order.createdBy ?? null,
-        asDivision(order.division),
-      ],
-    );
-  }
-  for (const order of system.customerOrders ?? []) {
-    await client.query(
-      `INSERT INTO customer_orders (
-         id, order_number, customer, placed_by, notes, status, submitted_at,
-         lines, print_batch, pick_request, created_at, updated_at, created_by, division
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
-       )`,
-      [
-        order.id,
-        order.orderNumber,
-        order.customer,
-        order.placedBy,
-        order.notes ?? null,
-        order.status,
-        order.submittedAt,
-        JSON.stringify(order.lines),
-        JSON.stringify(order.printBatch),
-        JSON.stringify(order.pickRequest),
-        order.createdAt ?? null,
-        order.updatedAt ?? null,
-        order.createdBy ?? null,
-        asDivision(order.division),
-      ],
-    );
-  }
-  for (const cube of system.itemCubes) {
-    await client.query(
-      `INSERT INTO item_cubes (
-         sku, description, length_inches, width_inches, height_inches,
-         cubic_inches, units_per_case, cubed_at, cubed_by, division
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      [
-        cube.sku,
-        cube.description,
-        cube.lengthInches,
-        cube.widthInches,
-        cube.heightInches,
-        cube.cubicInches,
-        cube.unitsPerCase,
-        cube.cubedAt,
-        cube.cubedBy ?? null,
-        asDivision(cube.division),
-      ],
-    );
-  }
-  const ledgerRow = system.licensePlateLedger ?? {
-    nextOrdinal: 0,
-    activeUsers: [],
-    reservations: [],
-  };
-  await client.query(
-    `INSERT INTO license_plate_ledger (id, next_ordinal, active_users, reservations)
-     VALUES (1, $1, $2::jsonb, $3::jsonb)`,
-    [
-      ledgerRow.nextOrdinal,
-      JSON.stringify(ledgerRow.activeUsers ?? []),
-      JSON.stringify(ledgerRow.reservations ?? []),
-    ],
-  );
-  for (const row of licensePlateRegistryRows(system)) {
-    await client.query(
-      `INSERT INTO license_plate_registry (number, owner_kind, owner_id)
-       VALUES ($1, $2, $3)`,
-      [row.number, row.ownerKind, row.ownerId],
-    );
-  }
-  for (const document of partitionSiteDatabases(system)) {
-    await client.query(
-      `INSERT INTO site_databases (database_name, site_id, division, payload)
-       VALUES ($1, $2, $3, $4::jsonb)`,
-      [
-        document.databaseName,
-        document.siteId,
-        document.division,
-        JSON.stringify(document),
-      ],
-    );
-  }
-  for (const transfer of system.siteTransfers ?? []) {
-    await client.query(
-      `INSERT INTO site_transfers (
-         id, division, status, sku, batch, quantity, source_site_id, source_location_id,
-         destination_site_id, destination_location_id, ordered_by, ordered_at, notes
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-      [
-        transfer.id,
-        asDivision(transfer.division),
-        transfer.status,
-        transfer.sku,
-        transfer.batch,
-        transfer.quantity,
-        transfer.sourceSiteId,
-        transfer.sourceLocationId,
-        transfer.destinationSiteId,
-        transfer.destinationLocationId,
-        transfer.orderedBy,
-        transfer.orderedAt,
-        transfer.notes ?? null,
-      ],
-    );
-  }
-  for (const transfer of system.facilityTransfers ?? []) {
-    await client.query(
-      `INSERT INTO facility_transfers (
-         id, division, status, trailer_code, source_site_id, destination_site_id,
-         source_nomenclature, destination_nomenclature, loaded_by, loaded_at,
-         received_by, received_at, notes, lines
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)`,
-      [
-        transfer.id,
-        asDivision(transfer.division),
-        transfer.status,
-        transfer.trailerCode,
-        transfer.sourceSiteId,
-        transfer.destinationSiteId,
-        transfer.sourceNomenclature,
-        transfer.destinationNomenclature,
-        transfer.loadedBy,
-        transfer.loadedAt,
-        transfer.receivedBy ?? null,
-        transfer.receivedAt ?? null,
-        transfer.notes ?? null,
-        JSON.stringify(transfer.lines ?? []),
-      ],
-    );
-  }
-  for (const allocation of system.allocations ?? []) {
-    await client.query(
-      `INSERT INTO inventory_allocations (
-         id, division, kind, status, sku, batch, quantity, location_id,
-         receiving_order_id, case_id, inventory_item_id, picks, created_at,
-         created_by, released_at, completed_at
-       ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16
-       )`,
-      [
-        allocation.id,
-        asDivision(allocation.division),
-        allocation.kind,
-        allocation.status,
-        allocation.sku,
-        allocation.batch ?? null,
-        allocation.quantity,
-        allocation.locationId,
-        allocation.receivingOrderId ?? null,
-        allocation.caseId ?? null,
-        allocation.inventoryItemId ?? null,
-        JSON.stringify(allocation.picks ?? []),
-        allocation.createdAt,
-        allocation.createdBy ?? null,
-        allocation.releasedAt ?? null,
-        allocation.completedAt ?? null,
-      ],
-    );
-  }
+  await saveSystemDiff(client, system);
 }
 
 export async function updatePostgres<T>(
   mutator: (system: InventorySystem) => T | Promise<T>,
 ): Promise<T> {
   return withInventoryLock(async (client) => {
-    const system = await loadSeededSystem(client);
+    const system = await loadSeededSystem(client, { transactionLimit: null });
     const result = await mutator(system);
     await saveSystem(client, InventorySystemSchema.parse(system));
     return result;
@@ -728,8 +164,15 @@ function autoImportDisabled(): boolean {
   );
 }
 
-async function loadSeededSystem(client: PoolClient): Promise<InventorySystem> {
-  let system = await loadSystem(client);
+async function loadSeededSystem(
+  client: PoolClient,
+  options: {
+    transactionLimit?: number | null;
+    logScope?: StockLogScope;
+    readOnly?: boolean;
+  } = {},
+): Promise<InventorySystem> {
+  let system = await loadSystem(client, options);
   const empty =
     system.rooms.length === 0 &&
     system.users.length === 0 &&
@@ -740,8 +183,12 @@ async function loadSeededSystem(client: PoolClient): Promise<InventorySystem> {
   if (empty) {
     system = await readAssembledSystem();
   }
-  const defaultsChanged = ensureSystemDefaults(system);
-  const seededUsers = await ensureDemoUsers(system);
+  const defaultsChanged = ensureSystemDefaults(system, {
+    reconcileAllocations: options.readOnly !== true,
+  });
+  // Demo accounts are seeded only into an empty store. A later read must not
+  // recreate a deleted demo user or rewrite stock in a store that already has data.
+  const seededUsers = empty ? await ensureDemoUsers(system) : false;
   if (empty || seededUsers || defaultsChanged) {
     await client.query("SAVEPOINT seed_users");
     try {
@@ -751,6 +198,13 @@ async function loadSeededSystem(client: PoolClient): Promise<InventorySystem> {
       console.error("Could not persist seeded demo accounts.", error);
       await client.query("ROLLBACK TO SAVEPOINT seed_users");
     }
+  }
+  const versions = await client.query<{ id: string; version: number }>(
+    "SELECT id, version FROM inventory_items",
+  );
+  const versionById = new Map(versions.rows.map((row) => [row.id, Number(row.version) || 1]));
+  for (const item of system.inventoryItems) {
+    item.version = versionById.get(item.id) ?? item.version ?? 1;
   }
   return system;
 }
@@ -779,6 +233,121 @@ export async function readAccountRecords(): Promise<InventorySystem> {
   });
 }
 
-export async function readFromPostgres(): Promise<InventorySystem> {
-  return withInventoryLock((client) => loadSeededSystem(client));
+export async function readFromPostgres(
+  scope: StockLogScope & { transactionLimit?: number | null } = {},
+): Promise<InventorySystem> {
+  const transactionLimit =
+    scope.transactionLimit === undefined ? STOCK_LOG_READ_LIMIT : scope.transactionLimit;
+  return withInventoryLock((client) =>
+    loadSeededSystem(client, {
+      transactionLimit,
+      readOnly: true,
+      logScope: {
+        division: scope.division,
+        siteId: scope.siteId,
+        includeUnscoped: scope.includeUnscoped,
+      },
+    }),
+  );
+}
+
+async function loadStockLog(
+  client: PoolClient,
+  transactionLimit: number | null | undefined,
+  scope: StockLogScope | undefined,
+) {
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (scope?.division) {
+    params.push(scope.division);
+    clauses.push(`division = $${params.length}`);
+  }
+  if (scope?.siteId) {
+    params.push(scope.siteId);
+    clauses.push(
+      scope.includeUnscoped
+        ? `(COALESCE(site_id, site_id_corrected) = $${params.length} OR COALESCE(site_id, site_id_corrected) IS NULL)`
+        : `COALESCE(site_id, site_id_corrected) = $${params.length}`,
+    );
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  if (transactionLimit && transactionLimit > 0) {
+    params.push(transactionLimit);
+    return client.query(
+      `SELECT * FROM inventory_transactions
+       ${where}
+       ORDER BY occurred_at DESC, id DESC
+       LIMIT $${params.length}`,
+      params,
+    );
+  }
+  return client.query(
+    `SELECT * FROM inventory_transactions ${where} ORDER BY occurred_at, id`,
+    params,
+  );
+}
+
+export async function adjustmentExists(
+  ownerId: string,
+  scope: { division: string; siteId?: string | null; includeUnscoped?: boolean },
+): Promise<boolean> {
+  const { getPool } = await import("@/backend/server/db");
+  const params: unknown[] = [ownerId, scope.division];
+  let siteClause = "";
+  if (scope.siteId) {
+    params.push(scope.siteId);
+    siteClause = scope.includeUnscoped
+      ? `AND (COALESCE(site_id, site_id_corrected) = $3 OR COALESCE(site_id, site_id_corrected) IS NULL)`
+      : `AND COALESCE(site_id, site_id_corrected) = $3`;
+  }
+  const result = await getPool().query(
+    `SELECT 1
+     FROM inventory_transactions
+     WHERE reference_type = 'adjustment'
+       AND reference_id = $1
+       AND division = $2
+       ${siteClause}
+     LIMIT 1`,
+    params,
+  );
+  return result.rows.length > 0;
+}
+
+export async function countDockFreightDeletes(day: string, division: string): Promise<number> {
+  const { getPool } = await import("@/backend/server/db");
+  const result = await getPool().query<{ count: string }>(
+    `SELECT count(*)::text AS count
+     FROM inventory_transactions
+     WHERE reference_type = 'dock-freight-delete'
+       AND division = $2
+       AND (occurred_at AT TIME ZONE 'UTC')::date = $1::date`,
+    [day, division],
+  );
+  return Number(result.rows[0]?.count ?? 0);
+}
+
+export async function loadMergedItemKeepers(): Promise<Map<string, string>> {
+  const { getPool } = await import("@/backend/server/db");
+  const result = await getPool().query<{ merged_id: string; keeper_id: string }>(
+    `SELECT merged_id::text, keeper_id::text
+     FROM inventory_duplicate_merge_log
+     WHERE merged_id <> keeper_id`,
+  );
+  return new Map(result.rows.map((row) => [row.merged_id, row.keeper_id]));
+}
+
+export async function loadDockPutawayRows(
+  orderIds: readonly string[],
+): Promise<InventorySystem["transactions"]> {
+  if (orderIds.length === 0) return [];
+  const { getPool } = await import("@/backend/server/db");
+  const result = await getPool().query(
+    `SELECT * FROM inventory_transactions
+     WHERE reference_type = 'receiving-order'
+       AND type = 'putaway'
+       AND quantity_delta > 0
+       AND reference_id = ANY($1::uuid[])`,
+    [orderIds],
+  );
+  return result.rows.map((row) => mapTransaction(row));
 }

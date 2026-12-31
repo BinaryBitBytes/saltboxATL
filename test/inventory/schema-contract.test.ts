@@ -74,10 +74,10 @@ describe("persisted schema matches app types", () => {
   });
 
   it("loads and writes site transfers with the same columns as the type", () => {
-    const store = fs.readFileSync(
-      path.join(process.cwd(), "backend/server/pg-store.ts"),
-      "utf8",
-    );
+    const store = [
+      fs.readFileSync(path.join(process.cwd(), "backend/server/pg-store.ts"), "utf8"),
+      fs.readFileSync(path.join(process.cwd(), "backend/server/pg-save.ts"), "utf8"),
+    ].join("\n");
     for (const column of Object.values(SITE_TRANSFER_COLUMNS)) {
       expect(store, column).to.include(column);
     }
@@ -91,10 +91,10 @@ describe("persisted schema matches app types", () => {
     ).to.deep.equal([]);
     expect(FACILITY_TRANSFER_SQL_COLUMNS).to.include("lines");
     expect(FACILITY_TRANSFER_SQL_COLUMNS).to.include("destination_nomenclature");
-    const store = fs.readFileSync(
-      path.join(process.cwd(), "backend/server/pg-store.ts"),
-      "utf8",
-    );
+    const store = [
+      fs.readFileSync(path.join(process.cwd(), "backend/server/pg-store.ts"), "utf8"),
+      fs.readFileSync(path.join(process.cwd(), "backend/server/pg-save.ts"), "utf8"),
+    ].join("\n");
     for (const column of Object.values(FACILITY_TRANSFER_COLUMNS)) {
       expect(store, column).to.include(column);
     }
@@ -107,10 +107,10 @@ describe("persisted schema matches app types", () => {
     ).to.deep.equal([]);
     expect(ALLOCATION_SQL_COLUMNS).to.include("picks");
     expect(ALLOCATION_SQL_COLUMNS).to.include("location_id");
-    const store = fs.readFileSync(
-      path.join(process.cwd(), "backend/server/pg-store.ts"),
-      "utf8",
-    );
+    const store = [
+      fs.readFileSync(path.join(process.cwd(), "backend/server/pg-store.ts"), "utf8"),
+      fs.readFileSync(path.join(process.cwd(), "backend/server/pg-save.ts"), "utf8"),
+    ].join("\n");
     for (const column of Object.values(ALLOCATION_COLUMNS)) {
       expect(store, column).to.include(column);
     }

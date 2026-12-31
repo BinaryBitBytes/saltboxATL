@@ -89,17 +89,11 @@ describe("bin container rules", () => {
   });
 
   it("gives every carton of a SKU its own license plate", () => {
-    expect(splitIntoCartonQuantities(25, 12)).to.deep.equal([12, 12, 1]);
+    expect(splitIntoCartonQuantities(25)).to.deep.equal([25]);
     const plates = ["00000001", "00000002", "00000003"];
     let index = 0;
     const cartons = cartonsForQuantity(25, 12, "00000010", () => plates[index++] ?? "00000099");
-    expect(cartons.map((carton) => carton.licensePlateNumber)).to.deep.equal([
-      "00000010",
-      "00000001",
-      "00000002",
-    ]);
-    expect(new Set(cartons.map((carton) => carton.licensePlateNumber)).size).to.equal(3);
-    expect(cartons.reduce((sum, carton) => sum + carton.quantity, 0)).to.equal(25);
+    expect(cartons).to.deep.equal([{ licensePlateNumber: "00000010", quantity: 25 }]);
   });
 
   it("keeps a whole carton's plate and issues a new plate only for a split piece", () => {

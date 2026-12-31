@@ -135,6 +135,27 @@ export async function backfillFromSnapshot(options: {
         };
       }
       await saveSystem(client, InventorySystemSchema.parse(system));
+      await client.query(`
+        INSERT INTO inventory_carton_mismatch_flags (inventory_item_id, sku, quantity, carton_quantity)
+        SELECT item.id, item.sku, item.quantity, COALESCE((
+          SELECT SUM((carton->>'quantity')::int)
+          FROM jsonb_array_elements(CASE WHEN jsonb_typeof(item.cartons) = 'array' THEN item.cartons ELSE '[]'::jsonb END) AS carton
+          WHERE carton->>'quantity' ~ '^[0-9]+$'
+        ), 0)
+        FROM inventory_items AS item
+        WHERE jsonb_typeof(COALESCE(item.cartons, '[]'::jsonb)) = 'array'
+          AND jsonb_array_length(COALESCE(item.cartons, '[]'::jsonb)) > 0
+          AND COALESCE((
+            SELECT SUM((carton->>'quantity')::int)
+            FROM jsonb_array_elements(item.cartons) AS carton
+            WHERE carton->>'quantity' ~ '^[0-9]+$'
+          ), 0) <> item.quantity
+        ON CONFLICT (inventory_item_id) DO UPDATE SET
+          sku = EXCLUDED.sku,
+          quantity = EXCLUDED.quantity,
+          carton_quantity = EXCLUDED.carton_quantity,
+          flagged_at = now()
+      `);
       await syncSnapshotBinaries(options.dataDir, system);
       const roundTrip = await loadSystem(client);
       if (roundTrip.users.length !== system.users.length) {

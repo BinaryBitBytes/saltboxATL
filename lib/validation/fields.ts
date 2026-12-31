@@ -128,9 +128,10 @@ export const LoginPasswordSchema = utf16Bound(z.string(), {
 export const SkuSchema = utf16Bound(z.string().trim(), {
   min: 1,
   max: LIMITS.sku,
-}).refine(isSku, {
-  error: "SKU may only include letters, numbers, dots, underscores, slashes, and hyphens.",
-});
+})
+  .refine(isSku, {
+    error: "SKU may only include letters, numbers, dots, underscores, slashes, and hyphens.",
+  });
 
 export const UpcSchema = utf16Bound(z.string().trim(), {
   min: 1,

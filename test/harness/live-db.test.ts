@@ -32,8 +32,20 @@ async function truncateInventory(): Promise<void> {
   const pool = createPool(url);
   try {
     await ensureDatabase(pool);
+    await pool.query(
+      "ALTER TABLE inventory_transactions DISABLE TRIGGER inventory_transactions_append_only_truncate",
+    );
+    await pool.query(
+      "ALTER TABLE inventory_transactions DISABLE TRIGGER inventory_transactions_append_only",
+    );
     await pool.query(`TRUNCATE ${INVENTORY_TABLES.join(", ")} CASCADE`);
   } finally {
+    await pool.query(
+      "ALTER TABLE inventory_transactions ENABLE TRIGGER inventory_transactions_append_only",
+    ).catch(() => undefined);
+    await pool.query(
+      "ALTER TABLE inventory_transactions ENABLE TRIGGER inventory_transactions_append_only_truncate",
+    ).catch(() => undefined);
     await pool.end();
   }
 }
@@ -45,6 +57,12 @@ async function resetToFreshlyMigrated(): Promise<void> {
   try {
     await ensureDatabase(pool);
     const tables = INVENTORY_TABLES.filter((table) => table !== "license_plate_ledger");
+    await pool.query(
+      "ALTER TABLE inventory_transactions DISABLE TRIGGER inventory_transactions_append_only_truncate",
+    );
+    await pool.query(
+      "ALTER TABLE inventory_transactions DISABLE TRIGGER inventory_transactions_append_only",
+    );
     await pool.query(`TRUNCATE ${tables.join(", ")} CASCADE`);
     await pool.query(`
       INSERT INTO license_plate_ledger (id, next_ordinal, active_users, reservations)
@@ -53,6 +71,12 @@ async function resetToFreshlyMigrated(): Promise<void> {
       SET next_ordinal = 0, active_users = '[]'::jsonb, reservations = '[]'::jsonb
     `);
   } finally {
+    await pool.query(
+      "ALTER TABLE inventory_transactions ENABLE TRIGGER inventory_transactions_append_only",
+    ).catch(() => undefined);
+    await pool.query(
+      "ALTER TABLE inventory_transactions ENABLE TRIGGER inventory_transactions_append_only_truncate",
+    ).catch(() => undefined);
     await pool.end();
   }
 }
@@ -352,16 +376,18 @@ async function resetToFreshlyMigrated(): Promise<void> {
           "000123",
         ]);
 
-        await pool.query(
-          "UPDATE inventory_transactions SET division = 'security' WHERE sku = $1",
-          ["000123"],
-        );
+        let appendOnlyFailed = false;
+        try {
+          await pool.query(
+            "UPDATE inventory_transactions SET division = 'security' WHERE sku = $1",
+            ["000123"],
+          );
+        } catch {
+          appendOnlyFailed = true;
+        }
+        expect(appendOnlyFailed).to.equal(true);
         report = await verifyParity({ dataDir });
-        expect(report.ok).to.equal(false);
-        await pool.query(
-          "UPDATE inventory_transactions SET division = 'hyperscale' WHERE sku = $1",
-          ["000123"],
-        );
+        expect(report.ok).to.equal(true);
 
         const original = await pool.query<{ password_hash: string }>(
           "SELECT password_hash FROM users WHERE email = $1",

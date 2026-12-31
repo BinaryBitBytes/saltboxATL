@@ -66,6 +66,38 @@ Use the pooled Neon URL for `DATABASE_URL` and the direct URL for `DATABASE_URL_
 
 Set `SALTBOX_REQUIRE_POSTGRES=true` in production so a missing or unreachable database fails closed. Leave it unset for local JSON mode, `npm run build`, and `next start` without Postgres.
 
+When `SALTBOX_REQUIRE_POSTGRES=true`, the app does not apply pending migrations on boot. Run `npm run db:migrate` during the deploy window. Set `SALTBOX_AUTO_MIGRATE=true` only if this environment should migrate itself. `SALTBOX_AUTO_MIGRATE=false` always disables runtime migration. If migrations are pending and runtime migration is off, `GET /api/health` returns HTTP 503. The response does not list migration ids. The server log names them.
+
+Before production, connect the app as a role that does not own `inventory_transactions`. The table owner can disable the append-only triggers. Run this as the owner, then point `DATABASE_URL` at `saltbox_app`:
+
+```sql
+CREATE ROLE saltbox_app LOGIN PASSWORD 'replace-me';
+GRANT CONNECT ON DATABASE saltbox TO saltbox_app;
+GRANT USAGE ON SCHEMA public TO saltbox_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO saltbox_app;
+REVOKE UPDATE, DELETE, TRUNCATE ON inventory_transactions FROM saltbox_app;
+GRANT SELECT, INSERT ON inventory_transactions TO saltbox_app;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON inventory_items_duplicate_archive FROM saltbox_app;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON inventory_duplicate_merge_log FROM saltbox_app;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON inventory_transaction_balance_quarantine FROM saltbox_app;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON schema_migrations FROM saltbox_app;
+REVOKE DELETE, TRUNCATE ON inventory_json_quarantine FROM saltbox_app;
+GRANT SELECT, INSERT, UPDATE ON inventory_json_quarantine TO saltbox_app;
+GRANT SELECT ON inventory_items_duplicate_archive, inventory_duplicate_merge_log, inventory_transaction_balance_quarantine, schema_migrations TO saltbox_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO saltbox_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO saltbox_app;
+```
+
+Keep `DATABASE_URL_UNPOOLED` on the owner role for `npm run db:migrate`. Set `SALTBOX_REQUIRE_APP_DB_ROLE=true` to refuse startup when `current_user` owns `inventory_transactions`. Without that flag, production and `SALTBOX_REQUIRE_POSTGRES=true` log a warning.
+
+A log row keeps `site_id` with a foreign key that refuses site deletion. The stock log is append-only, so the database cannot clear that reference when a site is removed. Transaction `inventory_item_id`, `location_id`, and `destination_location_id` have no foreign keys because historical rows can name deleted items and locations, and the append-only triggers cannot null those columns.
+
+Before migrating, check the Neon branch for inventory rows that exist only in `site_databases.payload`. Reads now use the normalized tables, so a JSON-only row that is not a duplicate of a live row is not loaded. `npm run harness:audit` query 6h reports the quantity delta from folding table duplicates and site-JSON-only duplicates into the keeper. Approve that delta before migrating. A rehearsal sample moved the on-hand total from 110 to 119.
+
+Rollback restores the pre-migration `pg_dump` into an empty database. Do not run `pg_restore --clean --if-exists`.
+
+CI runs `npm audit --omit=dev --audit-level=high`. That gate fails only on high or critical production advisories. Follow-up: the 3 moderate advisories currently reported through `shadcn` (`postcss-selector-parser`, `minimatch`, and `@isaacs/nonrecursive-glob-match`) are already on master and are not fixed in this PR.
+
 Check storage with `GET /api/health`. JSON mode returns HTTP 200. A configured database returns HTTP 200 when `SELECT 1` succeeds and HTTP 503 when Postgres is unreachable.
 
 Cloud cutover helpers:

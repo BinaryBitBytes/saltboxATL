@@ -27,6 +27,11 @@ export const PARITY_TABLES = [
   "site_transfers",
   "facility_transfers",
   "inventory_allocations",
+  "inventory_duplicate_merge_log",
+  "inventory_items_duplicate_archive",
+  "inventory_json_quarantine",
+  "inventory_carton_mismatch_flags",
+  "inventory_transaction_balance_quarantine",
 ] as const;
 
 export const INVENTORY_TABLES = [
@@ -56,6 +61,11 @@ export const INVENTORY_TABLES = [
   "site_transfers",
   "facility_transfers",
   "inventory_allocations",
+  "inventory_duplicate_merge_log",
+  "inventory_items_duplicate_archive",
+  "inventory_json_quarantine",
+  "inventory_carton_mismatch_flags",
+  "inventory_transaction_balance_quarantine",
 ] as const;
 
 export type InventoryTable = (typeof INVENTORY_TABLES)[number];

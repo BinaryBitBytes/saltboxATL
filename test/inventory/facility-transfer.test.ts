@@ -20,6 +20,7 @@ import {
   stockChangesBalance,
   transferUnitBalance,
 } from "@/lib/transfers/math";
+import { cartonQuantityTotal } from "@/lib/inventory/bin-container";
 import { routeTransferQuantity } from "@/lib/transfers/route";
 import { ValidationError } from "@/lib/validation/errors";
 
@@ -439,5 +440,40 @@ describe("facility transfer quantities", () => {
     ).to.throw(ValidationError, /Verify the receipt/);
     expect(transferUnitBalance(loaded).received).to.equal(0);
     expect(onHand(system, fiber.sku)).to.equal(before - 2);
+  });
+
+  it("resyncs source cartons on load and reuses one trailer code on receive", () => {
+    const system = createSeedSystem();
+    const alpha = hyperscaleSite(system, "ALPHA");
+    const beta = hyperscaleSite(system, "BETA");
+    const fiber = system.inventoryItems.find((item) => item.sku === "FBR-LC-12-100");
+    if (!fiber) throw new Error("Missing fiber");
+    fiber.quantity = 10;
+    fiber.cartons = [
+      { licensePlateNumber: "00000041", quantity: 6 },
+      { licensePlateNumber: "00000042", quantity: 4 },
+    ];
+    const loaded = loadFacilityTransfer(system, {
+      actingSiteId: alpha.id,
+      inventoryItemId: fiber.id,
+      destinationSiteId: beta.id,
+      trailerCode: "TN000188",
+      quantity: 4,
+      loadedBy: "Riley Associate",
+      now: NOW,
+    });
+    expect(fiber.quantity).to.equal(6);
+    expect(cartonQuantityTotal(fiber.cartons)).to.equal(6);
+    receiveFacilityTransfer(system, {
+      actingSiteId: beta.id,
+      transferId: loaded.id,
+      verified: true,
+      lines: [{ lineId: loaded.lines[0]!.id, quantity: 4 }],
+      receivedBy: "Jordan Associate",
+      now: LATER,
+    });
+    const trailers = (system.trailers ?? []).filter((trailer) => trailer.code === "TN000188");
+    expect(trailers).to.have.length(1);
+    expect(trailers[0]?.siteId).to.equal(beta.id);
   });
 });
