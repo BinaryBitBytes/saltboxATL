@@ -624,7 +624,16 @@ export const InventoryItemSchema = z.object({
   division: DivisionSchema.optional(),
   sku: SkuSchema,
   upc: UpcSchema.optional(),
-  batch: z.string().nullable().default(null),
+  batch: z
+    .string()
+    .nullable()
+    .default(null)
+    .transform((value) => {
+      if (value == null) return null;
+      const trimmed = value.trim();
+      return trimmed ? trimmed : null;
+    }),
+  version: z.number().int().positive().optional(),
   locationId: UuidSchema,
   licensePlateId: UuidSchema.nullable().optional(),
   licensePlateNumber: LicensePlateNumberSchema.nullable().optional(),
@@ -719,6 +728,9 @@ export const InventoryTransactionSchema = z.object({
   createdBy: z.string().optional(),
   notes: OptionalNotesSchema,
   cubeForced: z.boolean().optional(),
+  siteId: UuidSchema.nullable().optional(),
+  actorUserId: UuidSchema.nullable().optional(),
+  actorKind: z.enum(["user", "system"]).optional(),
 });
 export type InventoryTransaction = z.infer<typeof InventoryTransactionSchema>;
 
@@ -1656,6 +1668,7 @@ export const InventorySystemSchema = z.object({
   siteTransfers: z.array(SiteTransferSchema).optional(),
   facilityTransfers: z.array(FacilityTransferSchema).optional(),
   allocations: z.array(InventoryAllocationSchema).optional(),
+  storeVersion: z.number().int().nonnegative().optional(),
 });
 export type InventorySystem = z.infer<typeof InventorySystemSchema>;
 

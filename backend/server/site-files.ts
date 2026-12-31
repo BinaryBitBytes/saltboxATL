@@ -1,6 +1,10 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { commitFilesAtomic, writeFileAtomic } from "@/backend/server/atomic-write";
+import { recoverInventoryJson } from "@/backend/server/recover-json";
+import { ConflictError } from "@/backend/server/persist-errors";
 import path from "node:path";
-import { jsonDataDir, persistToJson, readJsonFile } from "@/backend/server/json-store";
+import { jsonDataDir, jsonDataPath, persistToJson, readJsonFile } from "@/backend/server/json-store";
 import {
   createSeedSystem,
   ensureDemoUsers,
@@ -28,18 +32,11 @@ type Manifest = {
 };
 
 let chain: Promise<unknown> = Promise.resolve();
-let depth = 0;
+const jsonWriteScope = new AsyncLocalStorage<true>();
 
 export function enqueueJsonWrite<T>(run: () => Promise<T>): Promise<T> {
-  if (depth > 0) return run();
-  const pending = chain.then(async () => {
-    depth += 1;
-    try {
-      return await run();
-    } finally {
-      depth -= 1;
-    }
-  });
+  if (jsonWriteScope.getStore()) return run();
+  const pending = chain.then(() => jsonWriteScope.run(true, run));
   chain = pending.then(
     () => undefined,
     () => undefined,
@@ -69,7 +66,24 @@ export async function readSiteDatabaseFile(
 ): Promise<SiteDatabaseDocument | null> {
   try {
     const raw = await readFile(documentPath(databaseName), "utf8");
-    return parseSiteDatabase(JSON.parse(raw) as unknown);
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    try {
+      return parseSiteDatabase(parsed);
+    } catch (error) {
+      console.error("Flagged invalid site database JSON.", { databaseName, error });
+      const recovered = recoverInventoryJson({
+        ...parsed,
+        users: [],
+        purchaseOrders: [],
+        receivingOrders: [],
+        shippingOrders: [],
+      });
+      return parseSiteDatabase({
+        ...parsed,
+        inventoryItems: recovered.inventoryItems,
+        transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+      });
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
@@ -79,10 +93,9 @@ export async function readSiteDatabaseFile(
 export async function writeSiteDatabaseFile(document: SiteDatabaseDocument): Promise<void> {
   const parsed = parseSiteDatabase(document);
   await mkdir(siteDatabaseDirectory(), { recursive: true });
-  await writeFile(
+  await writeFileAtomic(
     documentPath(parsed.databaseName),
     `${JSON.stringify(parsed, null, 2)}\n`,
-    "utf8",
   );
 }
 
@@ -136,7 +149,7 @@ async function writeManifest(sites: readonly Site[]): Promise<void> {
     })),
   };
   await mkdir(siteDatabaseDirectory(), { recursive: true });
-  await writeFile(manifestPath(), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  await writeFileAtomic(manifestPath(), `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
 export async function writePartition(system: InventorySystem): Promise<InventorySystem> {
@@ -197,8 +210,37 @@ export async function readAssembledSystem(): Promise<InventorySystem> {
   });
 }
 
-export async function persistCatalog(catalog: InventorySystem): Promise<void> {
+export async function persistCatalog(
+  catalog: InventorySystem,
+  expectedVersion?: number,
+  siteDocuments: readonly SiteDatabaseDocument[] = [],
+): Promise<void> {
   const parsed = InventorySystemSchema.parse(withoutSiteInventory(catalog));
-  await writeManifest(parsed.sites ?? []);
-  await persistToJson(parsed);
+  if (expectedVersion != null) {
+    const current = await readJsonFile();
+    const currentVersion = current?.storeVersion ?? 0;
+    if (current && currentVersion !== expectedVersion) {
+      throw new ConflictError("The inventory file changed. Reload and try again.");
+    }
+    parsed.storeVersion = expectedVersion + 1;
+  }
+  const manifest: Manifest = {
+    version: PARTITION_VERSION,
+    databases: (parsed.sites ?? []).map((site) => ({
+      databaseName: site.databaseName ?? siteDatabaseName(site),
+      siteId: site.id,
+      division: divisionOf(site),
+    })),
+  };
+  await mkdir(siteDatabaseDirectory(), { recursive: true });
+  await mkdir(jsonDataDir(), { recursive: true });
+  const files = [
+    ...siteDocuments.map((document) => ({
+      path: documentPath(parseSiteDatabase(document).databaseName),
+      contents: `${JSON.stringify(parseSiteDatabase(document), null, 2)}\n`,
+    })),
+    { path: manifestPath(), contents: `${JSON.stringify(manifest, null, 2)}\n` },
+    { path: jsonDataPath(), contents: `${JSON.stringify(parsed, null, 2)}\n` },
+  ];
+  await commitFilesAtomic(files);
 }

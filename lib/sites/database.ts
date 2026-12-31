@@ -9,6 +9,7 @@ import {
   InventoryItemSchema,
   InventorySystemSchema,
   InventoryTransactionSchema,
+  type InventoryTransaction,
   LicensePlateSchema,
   LocationSchema,
   RoomSchema,
@@ -276,15 +277,26 @@ export function partitionSiteDatabases(system: InventorySystem): SiteDatabaseDoc
     docs.get(siteId)?.inventoryItems.push(item);
   }
 
+  const unscopedTransactions: InventoryTransaction[] = [];
   for (const txn of system.transactions ?? []) {
     const siteId =
+      txn.siteId ??
       (txn.locationId ? locationSites.get(txn.locationId) : undefined) ??
       (txn.destinationLocationId
         ? locationSites.get(txn.destinationLocationId)
         : undefined) ??
       primarySiteId(system, divisionOf(txn));
-    if (!siteId) continue;
-    docs.get(siteId)?.transactions.push(txn);
+    if (!siteId) {
+      unscopedTransactions.push(txn);
+      continue;
+    }
+    docs.get(siteId)?.transactions.push({ ...txn, siteId });
+  }
+  if (unscopedTransactions.length > 0) {
+    const fallback = [...docs.values()][0];
+    if (fallback) {
+      fallback.transactions.push(...unscopedTransactions);
+    }
   }
 
   return [...docs.values()].sort((left, right) =>

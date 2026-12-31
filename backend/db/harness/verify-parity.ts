@@ -101,6 +101,14 @@ function stampDivision(value: unknown): unknown {
   return value;
 }
 
+const PARITY_IGNORED_KEYS = new Set([
+  "version",
+  "storeVersion",
+  "actorUserId",
+  "actorKind",
+  "siteId",
+]);
+
 function normalizeValue(value: unknown): unknown {
   if (value === undefined) return undefined;
   if (typeof value === "string") {
@@ -117,7 +125,13 @@ function normalizeValue(value: unknown): unknown {
   }
   if (value && typeof value === "object") {
     const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([key, entry]) => key !== "passwordHash" && entry !== undefined && entry !== null)
+      .filter(
+        ([key, entry]) =>
+          key !== "passwordHash" &&
+          !PARITY_IGNORED_KEYS.has(key) &&
+          entry !== undefined &&
+          entry !== null,
+      )
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([key, entry]) => [key, normalizeValue(entry)]);
     return Object.fromEntries(entries);

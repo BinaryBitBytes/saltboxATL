@@ -18,6 +18,7 @@ import {
 } from "@/lib/divisions";
 import type { Division, InventorySystem } from "@/lib/inventory-schema";
 import { reconcilePersistedAllocations } from "@/lib/allocation/persist";
+import { ConflictError } from "@/backend/server/persist-errors";
 import { nowIso } from "@/backend/server/helperUtils";
 import { canAccessMultiSite } from "@/lib/sites/access";
 import {
@@ -163,6 +164,7 @@ export async function updateSystem<T>(
   return enqueueJsonWrite(async () => {
     await ensureSiteDatabases();
     const catalog = await readCatalogFile();
+    const expectedVersion = catalog.storeVersion ?? 0;
     const divisionView = openDivisionWorkingCopy(
       catalog,
       viewer.division,
@@ -172,13 +174,21 @@ export async function updateSystem<T>(
     const site = (divisionView.sites ?? []).find((entry) => entry.id === viewer.siteId);
     if (!site) throw new Error("No work site is available.");
     const working = scopeToSite(divisionView, viewer.siteId);
+    const versions = new Map(
+      working.inventoryItems.map((item) => [item.id, item.version ?? 1]),
+    );
     const result = await mutator(working);
+    for (const item of working.inventoryItems) {
+      const loaded = versions.get(item.id);
+      if (loaded != null && (item.version ?? loaded) !== loaded) {
+        throw new ConflictError();
+      }
+      item.version = (loaded ?? 0) + 1;
+    }
     const merged = mergeSite(divisionView, working, viewer.siteId);
     const committed = commitWorkingCopy(catalog, merged, viewer.division, site.id);
-    for (const doc of committed.sites) {
-      await writeSiteDatabaseFile(doc);
-    }
-    await persistCatalog(committed.catalog);
+    committed.catalog.storeVersion = expectedVersion;
+    await persistCatalog(committed.catalog, expectedVersion, committed.sites);
     return result;
   });
 }
@@ -200,6 +210,7 @@ export async function updateAcrossSites<T>(
   return enqueueJsonWrite(async () => {
     await ensureSiteDatabases();
     const catalog = await readCatalogFile();
+    const expectedVersion = catalog.storeVersion ?? 0;
     const working = openDivisionWorkingCopy(
       catalog,
       division,
@@ -210,10 +221,8 @@ export async function updateAcrossSites<T>(
     if (!anchor) throw new Error("No work site is available.");
     const result = await mutator(working);
     const committed = commitWorkingCopy(catalog, working, division, anchor);
-    for (const document of committed.sites) {
-      await writeSiteDatabaseFile(document);
-    }
-    await persistCatalog(committed.catalog);
+    committed.catalog.storeVersion = expectedVersion;
+    await persistCatalog(committed.catalog, expectedVersion, committed.sites);
     return result;
   });
 }

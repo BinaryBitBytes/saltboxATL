@@ -58,6 +58,10 @@ import {
   type PlacementLocation,
 } from "@/lib/inventory/bin-container";
 import { allocateLicensePlate } from "@/lib/license-plate/assign";
+import { actorUserId, currentActor } from "@/lib/inventory/actor";
+import { findCartonMismatches, syncCartonsToQuantity } from "@/lib/inventory/bin-container";
+import { normalizeBatch, normalizeSku } from "@/lib/inventory/normalize";
+import { CorruptStoreError } from "@/backend/server/persist-errors";
 import { createId, nowIso } from "@/backend/server/helperUtils";
 import { divisionOf } from "@/lib/divisions";
 import { primarySiteId } from "@/lib/sites/database";
@@ -268,8 +272,6 @@ export function enrichTransactions(
   });
 }
 
-const MAX_TRANSACTIONS = 5000;
-
 function appendTransactions(
   system: InventorySystem,
   type: InventoryTransaction["type"],
@@ -278,14 +280,16 @@ function appendTransactions(
     occurredAt: string;
   },
 ) {
+  const actor = currentActor();
   for (const change of changes) {
+    const location = system.locations.find((entry) => entry.id === change.locationId);
     system.transactions.unshift({
       id: createId(),
       type,
       occurredAt: extra.occurredAt,
-      sku: change.sku,
+      sku: normalizeSku(change.sku),
       upc: change.upc,
-      batch: change.batch,
+      batch: normalizeBatch(change.batch),
       inventoryItemId: change.inventoryItemId,
       locationId: change.locationId,
       destinationLocationId:
@@ -299,13 +303,14 @@ function appendTransactions(
       referenceType: extra.referenceType,
       referenceId: extra.referenceId,
       scannedCode: extra.scannedCode,
-      createdBy: extra.createdBy,
+      createdBy: extra.createdBy ?? actor.displayName,
       notes: extra.notes,
       cubeForced: change.cubeForced === true,
+      siteId: location?.siteId ?? extra.siteId ?? null,
+      actorUserId: extra.actorUserId ?? actorUserId(actor),
+      actorKind: extra.actorKind ?? actor.kind,
+      division: extra.division ?? location?.division,
     });
-  }
-  if (system.transactions.length > MAX_TRANSACTIONS) {
-    system.transactions.length = MAX_TRANSACTIONS;
   }
 }
 
@@ -317,12 +322,54 @@ function writeStock(
   type: InventoryTransaction["type"],
   extra: Omit<Partial<InventoryTransaction>, "type"> & { occurredAt: string },
 ) {
+  const changedIds = new Set(changes.map((change) => change.inventoryItemId));
+  const quantityChanged = new Set(
+    changes
+      .filter((change) => change.quantityBefore !== change.quantityAfter)
+      .map((change) => change.inventoryItemId),
+  );
+  const takePlate = () => allocateLicensePlate(system, userId ?? "system").number;
+  const synced = items.map((item) => {
+    if (!changedIds.has(item.id)) return item;
+    const next = { ...item };
+    if (next.quantity <= 0) {
+      next.cartons = [];
+      next.licensePlateNumber = null;
+      return next;
+    }
+    if (!quantityChanged.has(item.id)) return next;
+    const cube = system.itemCubes.find(
+      (entry) => entry.sku.toLowerCase() === item.sku.toLowerCase(),
+    );
+    syncCartonsToQuantity(next, cube?.unitsPerCase, takePlate);
+    const cartonTotal = (next.cartons ?? []).reduce((sum, carton) => sum + carton.quantity, 0);
+    if ((next.cartons?.length ?? 0) > 0 && cartonTotal !== next.quantity) {
+      throw new CorruptStoreError(
+        `Carton quantities for ${next.sku} must sum to the line quantity.`,
+      );
+    }
+    return next;
+  });
   system.inventoryItems = stampInventoryLines(
     system,
     userId,
-    items,
-    new Set(changes.map((change) => change.inventoryItemId)),
+    synced,
+    changedIds,
   );
+  const mismatches = findCartonMismatches(
+    system.inventoryItems.filter((item) => !changedIds.has(item.id)),
+  );
+  if (mismatches.length > 0) {
+    console.error(
+      "Legacy carton quantities do not match on-hand quantity.",
+      mismatches.map((item) => ({
+        id: item.id,
+        sku: item.sku,
+        quantity: item.quantity,
+        cartonQuantity: item.cartonQuantity,
+      })),
+    );
+  }
   appendTransactions(system, type, changes, extra);
 }
 
@@ -2084,6 +2131,8 @@ export async function importInventorySpreadsheet(input: {
   confirmLargeInput?: boolean;
   confirmationQuantity?: number;
 }): Promise<InventorySpreadsheetImportResult> {
+  const { assertSpreadsheetSize } = await import("@/lib/inventory/spreadsheet-source");
+  assertSpreadsheetSize(Buffer.byteLength(input.text, "utf8"));
   const rows = parseInventorySpreadsheet(input.text);
   if (rows.length === 0) {
     throw new ServiceError("Spreadsheet has a header row but no inventory lines.");
@@ -2153,6 +2202,15 @@ export async function importInventorySpreadsheet(input: {
         now,
       });
       items = result.items;
+      if (change.licensePlateNumber) {
+        items = items.map((item) =>
+          item.sku.toLowerCase() === change.sku.toLowerCase() &&
+          (item.batch ?? "").toLowerCase() === (change.batch ?? "").toLowerCase() &&
+          item.locationId === change.locationId
+            ? { ...item, licensePlateNumber: change.licensePlateNumber }
+            : item,
+        );
+      }
       if (result.change) stockChanges.push(result.change);
     }
     if (stockChanges.length === 0) {

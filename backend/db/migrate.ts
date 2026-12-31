@@ -14,7 +14,7 @@ async function main() {
   }
   const pool = createPool(url);
   try {
-    await ensureDatabase(pool);
+    await ensureDatabase(pool, { migrate: true });
     console.log("PostgreSQL schema is ready.");
   } finally {
     await pool.end();

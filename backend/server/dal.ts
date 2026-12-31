@@ -13,6 +13,12 @@ import {
 import { restoreSessionAccount } from "@/lib/auth/session-account";
 import { SESSION_COOKIE, verifySessionToken } from "@/lib/auth/token";
 import type { PublicUser } from "@/lib/inventory-schema";
+import { enterActor, runWithActor } from "@/lib/inventory/actor";
+
+function bindUserActor(user: PublicUser): PublicUser {
+  enterActor({ kind: "user", userId: user.id, displayName: user.name });
+  return user;
+}
 
 export { toPublicUser } from "@/lib/validation/user-security";
 
@@ -29,7 +35,14 @@ export async function requireUser(): Promise<PublicUser> {
   if (!user) {
     redirect("/login");
   }
-  return user;
+  return bindUserActor(user);
+}
+
+export function runAsUser<T>(user: PublicUser, work: () => T): T {
+  return runWithActor(
+    { kind: "user", userId: user.id, displayName: user.name },
+    work,
+  );
 }
 
 export async function requirePermission(
@@ -39,7 +52,7 @@ export async function requirePermission(
   if (!hasPermission(user.role, permission)) {
     redirect("/");
   }
-  return user;
+  return bindUserActor(user);
 }
 
 export async function requireAnyPermission(
@@ -49,7 +62,7 @@ export async function requireAnyPermission(
   if (!hasAnyPermission(user.role, permissions)) {
     redirect("/");
   }
-  return user;
+  return bindUserActor(user);
 }
 
 export async function requireApiUser(): Promise<PublicUser> {
@@ -57,7 +70,7 @@ export async function requireApiUser(): Promise<PublicUser> {
   if (!user) {
     throw new ServiceError("Sign in required.", 401);
   }
-  return user;
+  return bindUserActor(user);
 }
 
 export async function requireApiPermission(
@@ -67,7 +80,7 @@ export async function requireApiPermission(
   if (!hasPermission(user.role, permission)) {
     throw new ServiceError("You do not have permission to do that.", 403);
   }
-  return user;
+  return bindUserActor(user);
 }
 
 export function withCreatedBy(
@@ -78,5 +91,12 @@ export function withCreatedBy(
     rawData && typeof rawData === "object" && !Array.isArray(rawData)
       ? (rawData as Record<string, unknown>)
       : {};
-  return { ...base, createdBy: user.name, passwordHash: undefined, password: undefined };
+  return {
+    ...base,
+    createdBy: user.name,
+    actorUserId: user.id,
+    actorKind: "user",
+    passwordHash: undefined,
+    password: undefined,
+  };
 }

@@ -182,6 +182,85 @@ export function takeCartons(
   return { kept, moved };
 }
 
+export function cartonQuantityTotal(
+  cartons: readonly StockCarton[] | null | undefined,
+): number {
+  return (cartons ?? []).reduce((sum, carton) => sum + carton.quantity, 0);
+}
+
+export function cartonMismatch(
+  item: {
+    sku?: string;
+    quantity: number;
+    cartons?: readonly StockCarton[] | null;
+  },
+): { sku?: string; quantity: number; cartonQuantity: number } | null {
+  if (!item.cartons || item.cartons.length === 0) {
+    return item.quantity === 0 ? null : null;
+  }
+  const cartonQuantity = cartonQuantityTotal(item.cartons);
+  if (cartonQuantity === item.quantity) return null;
+  return { sku: item.sku, quantity: item.quantity, cartonQuantity };
+}
+
+export function findCartonMismatches<
+  T extends { id?: string; sku?: string; quantity: number; cartons?: readonly StockCarton[] | null },
+>(items: readonly T[]): Array<T & { cartonQuantity: number }> {
+  const mismatches: Array<T & { cartonQuantity: number }> = [];
+  for (const item of items) {
+    const mismatch = cartonMismatch(item);
+    if (!mismatch) continue;
+    mismatches.push({ ...item, cartonQuantity: mismatch.cartonQuantity });
+  }
+  return mismatches;
+}
+
+/** Keep carton license-plate quantities aligned with the line quantity. */
+export function syncCartonsToQuantity(
+  item: {
+    quantity: number;
+    licensePlateNumber?: string | null;
+    cartons?: StockCarton[] | null;
+  },
+  unitsPerCase: number | null | undefined,
+  takePlate: () => string,
+): StockCarton[] | undefined {
+  if (item.quantity <= 0) {
+    item.cartons = [];
+    item.licensePlateNumber = null;
+    return item.cartons;
+  }
+  const current =
+    item.cartons && item.cartons.length > 0
+      ? item.cartons.map((carton) => ({ ...carton }))
+      : item.licensePlateNumber
+        ? [{ licensePlateNumber: item.licensePlateNumber, quantity: item.quantity }]
+        : [];
+  if (current.length === 0) return item.cartons ?? undefined;
+  const total = cartonQuantityTotal(current);
+  if (total === item.quantity) {
+    item.cartons = current;
+    item.licensePlateNumber = item.licensePlateNumber ?? current[0]?.licensePlateNumber ?? null;
+    return current;
+  }
+  if (total > item.quantity) {
+    const { kept } = takeCartons(current, total - item.quantity, unitsPerCase, takePlate);
+    item.cartons = kept;
+    item.licensePlateNumber = kept[0]?.licensePlateNumber ?? null;
+    return kept;
+  }
+  const extra = cartonsForQuantity(
+    item.quantity - total,
+    unitsPerCase,
+    null,
+    takePlate,
+  );
+  const next = appendCartons(current, extra);
+  item.cartons = next;
+  item.licensePlateNumber = item.licensePlateNumber ?? next[0]?.licensePlateNumber ?? null;
+  return next;
+}
+
 export function appendCartons(
   existing: readonly StockCarton[] | null | undefined,
   incoming: readonly StockCarton[],

@@ -25,6 +25,8 @@ export const MIGRATIONS = [
   { id: "019_facility_transfers", file: "019_facility_transfers.sql" },
   { id: "020_inventory_zone", file: "020_inventory_zone.sql" },
   { id: "021_inventory_allocations", file: "021_inventory_allocations.sql" },
+  { id: "022_data_integrity", file: "022_data_integrity.sql" },
+  { id: "023_legacy_transaction_types", file: "023_legacy_transaction_types.sql" },
 ] as const;
 
 /** Distinct from the inventory write lock so migrations and writers do not share a key. */
@@ -243,14 +245,49 @@ export async function acquireAdvisoryLock(
   await applyLockTimeout(client);
 }
 
-export async function ensureDatabase(target?: Pool): Promise<void> {
+export function autoMigrateEnabled(): boolean {
+  return process.env.SALTBOX_AUTO_MIGRATE !== "false";
+}
+
+export async function pendingMigrationIds(client: PoolClient): Promise<string[]> {
+  const tables = await client.query<{ exists: boolean }>(
+    "SELECT to_regclass('public.schema_migrations') IS NOT NULL AS exists",
+  );
+  if (!tables.rows[0]?.exists) return MIGRATIONS.map((migration) => migration.id);
+  const applied = await client.query<{ id: string }>("SELECT id FROM schema_migrations");
+  const appliedIds = new Set(applied.rows.map((row) => row.id));
+  return MIGRATIONS.map((migration) => migration.id).filter((id) => !appliedIds.has(id));
+}
+
+export async function ensureDatabase(
+  target?: Pool,
+  options: { migrate?: boolean } = {},
+): Promise<void> {
   const active = target ?? (usesPostgres() ? getPool() : undefined);
   if (!active) return;
-  if (!target && migrated) return;
+  const shouldMigrate = options.migrate === true || autoMigrateEnabled();
+  if (!target && migrated && shouldMigrate) return;
   const client = await active.connect();
   try {
     await client.query("BEGIN");
     await acquireAdvisoryLock(client, MIGRATION_LOCK_KEY);
+    if (!shouldMigrate) {
+      const pending = await pendingMigrationIds(client);
+      await client.query("COMMIT");
+      if (pending.length > 0) {
+        throw new Error(
+          `Pending migrations require npm run db:migrate: ${pending.join(", ")}`,
+        );
+      }
+      if (!target) migrated = true;
+      return;
+    }
+    await client.query("SELECT set_config('statement_timeout', $1, true)", [
+      process.env.SALTBOX_DB_MIGRATE_STATEMENT_TIMEOUT_MS?.trim() || "300000",
+    ]);
+    await client.query("SELECT set_config('lock_timeout', $1, true)", [
+      process.env.SALTBOX_DB_MIGRATE_LOCK_TIMEOUT_MS?.trim() || "60000",
+    ]);
     await client.query(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         id TEXT PRIMARY KEY,

@@ -1,5 +1,6 @@
 import { createId } from "@/backend/server/helperUtils";
 import { damageLogHighlight } from "@/lib/inventory/damage";
+import { normalizeBatch, normalizeSku } from "@/lib/inventory/normalize";
 import {
   INVENTORY_TRANSACTION_TYPES,
   type InventoryAllocation,
@@ -16,7 +17,8 @@ export const ALLOCATION_LOG_HIGHLIGHT =
 export const RELEASE_LOG_HIGHLIGHT =
   "border-yellow-400/80 bg-yellow-100/90 dark:border-yellow-200/60 dark:bg-yellow-950/60";
 
-const STOCK_LOG_LIMIT = 5000;
+/** Display/read page size. History itself is never truncated. */
+export const STOCK_LOG_READ_LIMIT = 500;
 
 const STOCK_LOG_TYPE_LABELS = {
   receiving: "Receiving",
@@ -83,7 +85,7 @@ export function pushStockHistory(
     quantityAfter?: number;
   },
 ): InventoryTransaction {
-  const sku = input.sku.trim();
+  const sku = normalizeSku(input.sku);
   const entry: InventoryTransaction = {
     id: createId(),
     division: input.division === "security" ? "security" : input.division ? "hyperscale" : undefined,
@@ -91,7 +93,7 @@ export function pushStockHistory(
     occurredAt: input.occurredAt,
     sku: sku || "STOCK",
     upc: input.upc,
-    batch: input.batch ?? null,
+    batch: normalizeBatch(input.batch ?? null),
     inventoryItemId: input.inventoryItemId ?? null,
     locationId: input.locationId ?? null,
     destinationLocationId: input.destinationLocationId ?? null,
@@ -106,9 +108,6 @@ export function pushStockHistory(
   };
   if (!system.transactions) system.transactions = [];
   system.transactions.unshift(entry);
-  if (system.transactions.length > STOCK_LOG_LIMIT) {
-    system.transactions.length = STOCK_LOG_LIMIT;
-  }
   return entry;
 }
 

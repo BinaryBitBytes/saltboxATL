@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { canonicalNowIso } from "@/lib/datetime";
 import { ReceivingOrderSchema } from "@/lib/inventory-schema";
 
 /** Generate a new UUID (browser / Node 19+) */
@@ -7,7 +8,7 @@ export function createId(): string {
 }
 
 export function nowIso(): string {
-  return new Date().toISOString();
+  return canonicalNowIso();
 }
 
 /** Partial update helper */

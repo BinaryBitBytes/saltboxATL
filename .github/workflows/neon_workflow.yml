@@ -37,7 +37,10 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx tsc --noEmit
+      - run: npm run lint
       - run: npm test
+      - run: npm run build
+      - run: npm audit --omit=dev
 
   create_neon_branch:
     name: Create Neon Branch
@@ -70,6 +73,21 @@ jobs:
         env:
           DATABASE_URL: ${{ steps.create-branch.outputs.db_url }}
           DATABASE_URL_UNPOOLED: ${{ steps.create-branch.outputs.db_url }}
+          SALTBOX_DB_MIGRATE_STATEMENT_TIMEOUT_MS: "300000"
+          SALTBOX_DB_MIGRATE_LOCK_TIMEOUT_MS: "60000"
+      - name: Rerun migrations to confirm idempotence
+        run: npm run db:migrate
+        env:
+          DATABASE_URL: ${{ steps.create-branch.outputs.db_url }}
+          DATABASE_URL_UNPOOLED: ${{ steps.create-branch.outputs.db_url }}
+      - name: Run two migrators concurrently
+        run: |
+          npm run db:migrate &
+          npm run db:migrate &
+          wait
+        env:
+          DATABASE_URL: ${{ steps.create-branch.outputs.db_url }}
+          DATABASE_URL_UNPOOLED: ${{ steps.create-branch.outputs.db_url }}
       - name: Check cloud database connectivity
         run: npm run harness:check
         env:
@@ -83,10 +101,16 @@ jobs:
           DATABASE_URL: ${{ steps.create-branch.outputs.db_url_pooled }}
           DATABASE_URL_UNPOOLED: ${{ steps.create-branch.outputs.db_url }}
       - name: Run tests against the Neon preview branch
-        run: npm test
+        run: |
+          npm test | tee /tmp/neon-test.log
+          if grep -E "postgres data integrity|live cloud database|postgresql inventory mapping" /tmp/neon-test.log | grep -q "skip"; then
+            echo "Postgres tests skipped while DATABASE_URL is set."
+            exit 1
+          fi
         env:
           DATABASE_URL: ${{ steps.create-branch.outputs.db_url_pooled }}
           DATABASE_URL_UNPOOLED: ${{ steps.create-branch.outputs.db_url }}
+          SALTBOX_REQUIRE_POSTGRES_TESTS: "true"
 
   delete_neon_branch:
     name: Delete Neon Branch
