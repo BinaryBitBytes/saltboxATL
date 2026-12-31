@@ -592,6 +592,41 @@ describe("data integrity protections", () => {
     expect(recovered.inventoryItems).to.have.length(seed.inventoryItems.length);
   });
 
+  it("rejects a spreadsheet import when the version token is stale", async () => {
+    const { readSystem } = await import("@/backend/server/store");
+    const system = await readSystem();
+    const item = system.inventoryItems[0];
+    const location = system.locations.find((entry) => entry.id === item?.locationId);
+    expect(item).to.not.equal(undefined);
+    expect(location).to.not.equal(undefined);
+    const csv = `SKU,UPC,Qty,Location\n${item!.sku},,${item!.quantity},${location!.code}`;
+    const preview = await importInventorySpreadsheet({
+      text: csv,
+      mode: "set",
+      dryRun: true,
+    });
+    expect(preview.version).to.be.a("number");
+    let rejected = false;
+    try {
+      await importInventorySpreadsheet({
+        text: csv,
+        mode: "set",
+        dryRun: true,
+        expectedVersion: (preview.version ?? 0) + 1,
+      });
+    } catch (error) {
+      rejected = error instanceof ConflictError && /Preview the spreadsheet again/.test(error.message);
+    }
+    expect(rejected).to.equal(true);
+    const matched = await importInventorySpreadsheet({
+      text: csv,
+      mode: "set",
+      dryRun: true,
+      expectedVersion: preview.version,
+    });
+    expect(matched.dryRun).to.equal(true);
+  });
+
   it("enforces the spreadsheet byte limit in the service layer", async () => {
     let failed = false;
     try {
@@ -690,6 +725,7 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
       await ensureDatabase(pool);
       const version = await pool.query<{ version: string }>("SELECT version() AS version");
       if (/pglite/i.test(version.rows[0]?.version ?? "") || process.env.SALTBOX_PGLITE === "true") {
+        this.test!.title += " [skipped: PGlite does not enforce the inventory_transactions TRUNCATE trigger]";
         this.skip();
       }
       await pool.query(
@@ -1793,5 +1829,50 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
     const cartonSum = (item?.cartons ?? []).reduce((sum, carton) => sum + carton.quantity, 0);
     expect(item?.quantity ?? 0).to.equal(0);
     expect(cartonSum).to.equal(0);
+  });
+
+  it("keeps a flagged invalid carton in the JSON export", async function () {
+    if (!usesPostgres()) this.skip();
+    const { exportPostgresToJson } = await import("@/backend/db/harness/export-json");
+    const { readdir, readFile } = await import("node:fs/promises");
+    const pool = createPool(unpooledDatabaseUrl()!);
+    const outDir = await mkdtemp(path.join(os.tmpdir(), "saltbox-export-carton-"));
+    let itemId = "";
+    let original: unknown = null;
+    try {
+      await readFromPostgres({ transactionLimit: null });
+      const row = await pool.query<{ id: string; cartons: unknown }>(
+        "SELECT id, cartons FROM inventory_items WHERE cartons IS NOT NULL LIMIT 1",
+      );
+      if (!row.rows[0]) this.skip();
+      itemId = row.rows[0].id;
+      original = row.rows[0].cartons;
+      await pool.query(
+        "UPDATE inventory_items SET cartons = $2::jsonb WHERE id = $1",
+        [itemId, JSON.stringify([{ licensePlateNumber: "12", quantity: 1 }])],
+      );
+      const exported = await exportPostgresToJson(outDir, { overwrite: true });
+      expect(exported.ok).to.equal(true);
+      const siteDir = path.join(outDir, "site-databases");
+      const files = (await readdir(siteDir)).filter((name) => name.endsWith(".json") && name !== "manifest.json");
+      let kept = false;
+      for (const file of files) {
+        const payload = JSON.parse(await readFile(path.join(siteDir, file), "utf8")) as {
+          inventoryItems?: Array<{ id?: string; cartons?: Array<{ licensePlateNumber?: string }> }>;
+        };
+        const item = payload.inventoryItems?.find((entry) => entry.id === itemId);
+        if (item?.cartons?.some((carton) => carton.licensePlateNumber === "12")) kept = true;
+      }
+      expect(kept).to.equal(true);
+    } finally {
+      if (itemId) {
+        await pool.query("UPDATE inventory_items SET cartons = $2::jsonb WHERE id = $1", [
+          itemId,
+          JSON.stringify(original),
+        ]);
+      }
+      await pool.end();
+      await rm(outDir, { recursive: true, force: true });
+    }
   });
 });

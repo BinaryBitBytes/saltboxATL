@@ -94,7 +94,7 @@ export async function exportPostgresToJson(
         }
       }
       await client.query("COMMIT");
-      await writePartition(system);
+      await writePartition(system, { keepInvalidCartons: true });
       await exportStorageBinaries(resolved, system, storage);
       return {
         ok: true,

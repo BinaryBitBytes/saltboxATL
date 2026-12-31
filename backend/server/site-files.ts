@@ -162,12 +162,27 @@ async function writeManifest(sites: readonly Site[]): Promise<void> {
   await writeFileAtomic(manifestPath(), `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
-export async function writePartition(system: InventorySystem): Promise<InventorySystem> {
-  const documents = partitionSiteDatabases(system).map((document) => parseSiteDatabase(document));
+export async function writePartition(
+  system: InventorySystem,
+  options: { keepInvalidCartons?: boolean } = {},
+): Promise<InventorySystem> {
+  const documents = partitionSiteDatabases(system).map((document) =>
+    options.keepInvalidCartons ? document : parseSiteDatabase(document),
+  );
   for (const document of documents) {
-    await writeSiteDatabaseFile(document);
+    if (options.keepInvalidCartons) {
+      await mkdir(siteDatabaseDirectory(), { recursive: true });
+      await writeFileAtomic(
+        documentPath(document.databaseName),
+        `${JSON.stringify(document, null, 2)}\n`,
+      );
+    } else {
+      await writeSiteDatabaseFile(document);
+    }
   }
-  const catalog = InventorySystemSchema.parse(withoutSiteInventory(system));
+  const catalog = options.keepInvalidCartons
+    ? withoutSiteInventory(system)
+    : InventorySystemSchema.parse(withoutSiteInventory(system));
   await writeManifest(catalog.sites ?? []);
   await persistToJson(catalog);
   return catalog;
