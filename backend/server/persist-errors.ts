@@ -8,6 +8,16 @@ export class ConflictError extends Error {
   }
 }
 
+export class DuplicateInventoryError extends Error {
+  status = 409;
+  code = "duplicate-inventory";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "DuplicateInventoryError";
+  }
+}
+
 export class CorruptStoreError extends Error {
   status = 409;
   code = "corrupt-store";

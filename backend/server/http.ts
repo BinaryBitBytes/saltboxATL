@@ -1,7 +1,11 @@
 import { NextResponse } from "next/server";
 import { flattenError, ZodError } from "zod";
 import { ServiceError } from "@/backend/server/inventory-service";
-import { ConflictError, CorruptStoreError } from "@/backend/server/persist-errors";
+import {
+  ConflictError,
+  CorruptStoreError,
+  DuplicateInventoryError,
+} from "@/backend/server/persist-errors";
 import { hydrateForDom, sanitizeDomStrings } from "@/lib/validation/dom-hydration";
 import { ValidationError } from "@/lib/validation/errors";
 
@@ -14,7 +18,8 @@ export function jsonError(error: unknown, fallbackStatus = 500) {
     error instanceof ServiceError ||
     error instanceof ValidationError ||
     error instanceof ConflictError ||
-    error instanceof CorruptStoreError
+    error instanceof CorruptStoreError ||
+    error instanceof DuplicateInventoryError
   ) {
     return NextResponse.json(
       sanitizeDomStrings({

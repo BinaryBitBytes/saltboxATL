@@ -14,7 +14,7 @@ import { parseStoredPalletsResult, parseBackorderLinesResult } from "@/backend/s
 import { createSeedSystem } from "@/backend/server/seed";
 import { usesPostgres, createPool, ensureDatabase, unpooledDatabaseUrl, resetMigratedForTests, closePool } from "@/backend/server/db";
 import { loadSystem, saveSystem, updatePostgres, readFromPostgres } from "@/backend/server/pg-store";
-import { ConflictError } from "@/backend/server/persist-errors";
+import { ConflictError, DuplicateInventoryError } from "@/backend/server/persist-errors";
 import type { InventorySystem, InventoryTransaction } from "@/lib/inventory-schema";
 import { skuIdentity } from "@/lib/inventory/normalize";
 import { addQuantity } from "@/backend/server/inventory-ops";
@@ -126,7 +126,19 @@ describe("data integrity protections", () => {
         quantity: 1,
         now: "2026-01-02T03:04:00Z",
       }),
-    ).to.throw(/Duplicate inventory lines/);
+    ).to.throw(DuplicateInventoryError);
+    try {
+      addQuantity([first, second], {
+        sku: "DUP1",
+        batch: null,
+        locationId: location.id,
+        quantity: 1,
+        now: "2026-01-02T03:04:00Z",
+      });
+    } catch (error) {
+      expect(error).to.be.instanceOf(DuplicateInventoryError);
+      expect((error as DuplicateInventoryError).status).to.equal(409);
+    }
   });
 
   it("rejects an invalid spreadsheet license plate instead of blanking it", () => {

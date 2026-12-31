@@ -119,7 +119,7 @@ import {
   setOnHandQuantity,
   type StockChange,
 } from "@/backend/server/inventory-ops";
-import { readSystem, updateSystem } from "@/backend/server/store";
+import { readFullLogSystem, readSystem, updateSystem } from "@/backend/server/store";
 import { matchesScan, parseScanCode } from "@/lib/scan-code";
 import {
   addStructuredLocation,
@@ -2252,12 +2252,12 @@ export async function importInventorySpreadsheet(input: {
 }
 
 export async function getTransactionRows(): Promise<InventoryTransactionRow[]> {
-  const system = await readSystem();
+  const system = await readFullLogSystem();
   return enrichTransactions(system);
 }
 
 export async function getDamageReport(): Promise<DamageReport> {
-  const system = await readSystem();
+  const system = await readFullLogSystem();
   return buildDamageReport(system.transactions);
 }
 

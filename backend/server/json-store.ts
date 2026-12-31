@@ -27,6 +27,14 @@ export async function persistToJson(
   system: InventorySystem,
   expectedVersion?: number,
 ): Promise<void> {
+  const { withJsonFileLock } = await import("@/backend/server/json-lock");
+  return withJsonFileLock(() => persistToJsonUnlocked(system, expectedVersion));
+}
+
+async function persistToJsonUnlocked(
+  system: InventorySystem,
+  expectedVersion?: number,
+): Promise<void> {
   const directory = jsonDataDir();
   await mkdir(directory, { recursive: true });
   if (expectedVersion != null) {

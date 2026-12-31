@@ -5,6 +5,7 @@ import { recoverInventoryJson } from "@/backend/server/recover-json";
 import { ConflictError } from "@/backend/server/persist-errors";
 import path from "node:path";
 import { jsonDataDir, jsonDataPath, persistToJson, readJsonFile } from "@/backend/server/json-store";
+import { withJsonFileLock } from "@/backend/server/json-lock";
 import {
   createSeedSystem,
   ensureDemoUsers,
@@ -34,34 +35,11 @@ type Manifest = {
 let chain: Promise<unknown> = Promise.resolve();
 const jsonWriteScope = new AsyncLocalStorage<true>();
 
-async function withJsonFileLock<T>(run: () => Promise<T>): Promise<T> {
-  const { open, unlink } = await import("node:fs/promises");
-  await mkdir(jsonDataDir(), { recursive: true });
-  const lockPath = path.join(jsonDataDir(), ".inventory.lock");
-  const started = Date.now();
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  while (!handle) {
-    try {
-      handle = await open(lockPath, "wx");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (Date.now() - started > 15_000) {
-        throw new Error("Timed out waiting for the inventory file lock.");
-      }
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-  }
-  try {
-    return await run();
-  } finally {
-    await handle.close();
-    await unlink(lockPath).catch(() => undefined);
-  }
-}
-
 export function enqueueJsonWrite<T>(run: () => Promise<T>): Promise<T> {
   if (jsonWriteScope.getStore()) return run();
-  const pending = chain.then(() => jsonWriteScope.run(true, () => withJsonFileLock(run)));
+  const pending = chain.then(() =>
+    jsonWriteScope.run(true, () => withJsonFileLock(run)),
+  );
   chain = pending.then(
     () => undefined,
     () => undefined,
@@ -238,6 +216,16 @@ export async function readAssembledSystem(): Promise<InventorySystem> {
 }
 
 export async function persistCatalog(
+  catalog: InventorySystem,
+  expectedVersion?: number,
+  siteDocuments: readonly SiteDatabaseDocument[] = [],
+): Promise<void> {
+  return withJsonFileLock(() =>
+    persistCatalogUnlocked(catalog, expectedVersion, siteDocuments),
+  );
+}
+
+async function persistCatalogUnlocked(
   catalog: InventorySystem,
   expectedVersion?: number,
   siteDocuments: readonly SiteDatabaseDocument[] = [],

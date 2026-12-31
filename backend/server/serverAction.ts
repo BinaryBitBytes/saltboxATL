@@ -41,6 +41,7 @@ import {
   ServiceError,
 } from "@/backend/server/inventory-service";
 import { requireApiPermission, withCreatedBy } from "@/backend/server/dal";
+import { ConflictError, DuplicateInventoryError } from "@/backend/server/persist-errors";
 import { hasPermission } from "@/lib/auth/permissions";
 import type {
   ItemCube,
@@ -98,6 +99,9 @@ function clientPayload<T>(data: T): T {
 
 function fail(error: unknown): ActionFailure {
   if (error instanceof ServiceError || error instanceof ValidationError) {
+    return { ok: false, error: sanitizeDomText(error.message) };
+  }
+  if (error instanceof DuplicateInventoryError || error instanceof ConflictError) {
     return { ok: false, error: sanitizeDomText(error.message) };
   }
   if (error instanceof Error) {

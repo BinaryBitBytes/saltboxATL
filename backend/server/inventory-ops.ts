@@ -12,6 +12,7 @@ import {
   type InventoryLineDetails,
 } from "@/lib/inventory/details";
 import { inventoryKey } from "@/lib/inventory/keys";
+import { DuplicateInventoryError } from "@/backend/server/persist-errors";
 import { normalizeBatch, normalizeSku, normalizeUpc } from "@/lib/inventory/normalize";
 import {
   assertDamageChangesBalance,
@@ -83,7 +84,7 @@ function itemMap(items: InventoryItem[], key?: string) {
   }
   if (key && duplicates.has(key)) {
     const item = map.get(key);
-    throw new Error(
+    throw new DuplicateInventoryError(
       `Duplicate inventory lines share SKU ${item?.sku ?? ""}, batch ${item?.batch ?? ""}, and location ${item?.locationId ?? ""}.`,
     );
   }

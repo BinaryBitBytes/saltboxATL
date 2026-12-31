@@ -150,7 +150,7 @@ export async function updatePostgres<T>(
   mutator: (system: InventorySystem) => T | Promise<T>,
 ): Promise<T> {
   return withInventoryLock(async (client) => {
-    const system = await loadSeededSystem(client, { transactionLimit: STOCK_LOG_READ_LIMIT });
+    const system = await loadSeededSystem(client, { transactionLimit: null });
     const result = await mutator(system);
     await saveSystem(client, InventorySystemSchema.parse(system));
     return result;

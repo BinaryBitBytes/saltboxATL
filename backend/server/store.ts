@@ -34,7 +34,9 @@ import {
 
 export async function readFullSystem(): Promise<InventorySystem> {
   assertStorageConfigured();
-  const system = usesPostgres() ? await readFromPostgres() : await readAssembledSystem();
+  const system = usesPostgres()
+    ? await readFromPostgres({ transactionLimit: null })
+    : await readAssembledSystem();
   reconcilePersistedAllocations(system, nowIso());
   return system;
 }
@@ -142,6 +144,37 @@ export async function getSystem(): Promise<DomSafeInventorySystem> {
 
 export async function readSystem(): Promise<InventorySystem> {
   return readScopedSystem();
+}
+
+/** Full scoped stock log for reports, exports, and audit views. */
+export async function readFullLogSystem(): Promise<InventorySystem> {
+  assertStorageConfigured();
+  const viewer = await resolveViewerSite();
+  if (usesPostgres()) {
+    const full = await readFromPostgres({
+      division: viewer.division,
+      siteId: viewer.siteId,
+      includeUnscoped: !viewer.siteId,
+      transactionLimit: null,
+    });
+    reconcilePersistedAllocations(full, nowIso());
+    const scoped = viewer.siteId
+      ? scopeToSite(scopeSystem(full, viewer.division), viewer.siteId)
+      : scopeSystem(full, viewer.division);
+    scoped.users = filterUsersForViewer(scoped.users, viewer.role);
+    return scoped;
+  }
+  const divisionView = await readJsonDivision(viewer.division);
+  const site = (divisionView.sites ?? []).find((entry) => entry.id === viewer.siteId);
+  const view =
+    viewer.siteId && site ? scopeToSite(divisionView, viewer.siteId) : divisionView;
+  view.users = filterUsersForViewer(view.users, viewer.role);
+  return view;
+}
+
+export async function getFullLogSystem(): Promise<DomSafeInventorySystem> {
+  await connection();
+  return hydrateInventoryForDom(await readFullLogSystem());
 }
 
 /** Every work site in the viewer's division, including transfer trailers between them. */

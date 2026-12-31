@@ -1,5 +1,5 @@
 import { T } from "@/frontend/client/language";
-import { getSystem } from "@/backend/server/store";
+import { getFullLogSystem } from "@/backend/server/store";
 import { requireUser } from "@/backend/server/dal";
 import { hasPermission } from "@/lib/auth/permissions";
 import { buildLogbookEntries } from "@/lib/logbook/entries";
@@ -7,7 +7,7 @@ import { LogbookWorkspace } from "@/frontend/client/logbook-workspace";
 
 export default async function LogbookPage() {
   const user = await requireUser();
-  const system = await getSystem();
+  const system = await getFullLogSystem();
   const locationCodes = new Map(
     system.locations.map((location) => [location.id, location.code]),
   );
