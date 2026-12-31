@@ -251,6 +251,65 @@ describe("data integrity protections", () => {
     }
   });
 
+  it("keeps null pallets and backorder lines in JSON mode", async function () {
+    if (usesPostgres()) this.skip();
+    const directory = await mkdtemp(path.join(os.tmpdir(), "saltbox-null-arrays-"));
+    const previous = process.env.SALTBOX_JSON_DATA_DIR;
+    process.env.SALTBOX_JSON_DATA_DIR = directory;
+    try {
+      const seed = createSeedSystem();
+      const orderId = createId();
+      seed.receivingOrders = [
+        {
+          id: orderId,
+          poNumber: "PO-NULL",
+          receivedAt: "2026-01-02T03:04:00Z",
+          vendor: "Vendor",
+          orderNumber: "RO-NULL",
+          carrierInbound: "Carrier",
+          receiverName: "Receiver",
+          loadPalletCount: 0,
+          status: "draft",
+          pallets: null,
+          backorderLines: null,
+          isPartialed: false,
+          workingPalletId: null,
+        } as never,
+        ...seed.receivingOrders,
+      ];
+      const { writeFile, readFile } = await import("node:fs/promises");
+      await writeFile(path.join(directory, "inventory.json"), `${JSON.stringify(seed, null, 2)}\n`);
+      const { ensureSiteDatabases, readCatalogFile, persistCatalog, readAllSiteDocuments } = await import(
+        "@/backend/server/site-files"
+      );
+      await ensureSiteDatabases();
+      const catalog = await readCatalogFile();
+      catalog.rooms.push({ id: createId(), name: "Null room", division: "hyperscale" });
+      await persistCatalog(catalog, catalog.storeVersion ?? 0, await readAllSiteDocuments());
+      const saved = JSON.parse(await readFile(path.join(directory, "inventory.json"), "utf8")) as {
+        receivingOrders: Array<{ id: string; pallets: unknown; backorderLines: unknown }>;
+      };
+      const row = saved.receivingOrders.find((entry) => entry.id === orderId);
+      expect(row?.pallets).to.equal(null);
+      expect(row?.backorderLines).to.equal(null);
+      const quarantine = JSON.parse(
+        await readFile(path.join(directory, "json-quarantine.json"), "utf8"),
+      ) as { entries: Array<{ ownerId: string; fieldName: string; original: unknown }> };
+      const pallets = quarantine.entries.find(
+        (entry) => entry.ownerId === orderId && entry.fieldName === "pallets",
+      );
+      const backorder = quarantine.entries.find(
+        (entry) => entry.ownerId === orderId && entry.fieldName === "backorderLines",
+      );
+      expect(pallets?.original).to.equal(null);
+      expect(backorder?.original).to.equal(null);
+    } finally {
+      if (previous === undefined) delete process.env.SALTBOX_JSON_DATA_DIR;
+      else process.env.SALTBOX_JSON_DATA_DIR = previous;
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("flags invalid stored pallets and backorder lines without throwing", () => {
     const pallets = parseStoredPalletsResult([{ id: "bad" }]);
     expect(pallets.invalid).to.equal(true);
@@ -633,6 +692,39 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
     expect(nextSum).to.equal(versionSum);
   });
 
+  it("keeps null pallets and backorder lines across an unrelated Postgres save", async function () {
+    if (!usesPostgres()) this.skip();
+    const orderId = createId();
+    const pool = createPool(unpooledDatabaseUrl()!);
+    try {
+      await pool.query(
+        `INSERT INTO receiving_orders (
+           id, po_number, received_at, vendor, order_number, carrier_inbound, receiver_name, status, pallets, backorder_lines
+         ) VALUES ($1, 'PO-NULL', now(), 'Vendor', 'RO-NULL', 'Carrier', 'Receiver', 'draft', 'null'::jsonb, 'null'::jsonb)`,
+        [orderId],
+      );
+      await updatePostgres((system) => {
+        system.rooms.push({ id: createId(), name: "Null save room", division: "hyperscale" });
+      });
+      const saved = await pool.query<{ pallets: unknown; backorder_lines: unknown }>(
+        "SELECT pallets, backorder_lines FROM receiving_orders WHERE id = $1",
+        [orderId],
+      );
+      expect(saved.rows[0]?.pallets).to.equal(null);
+      expect(saved.rows[0]?.backorder_lines).to.equal(null);
+      const quarantine = await pool.query(
+        `SELECT field_name FROM inventory_json_quarantine
+         WHERE owner_table = 'receiving_orders' AND owner_id = $1 AND superseded_at IS NULL`,
+        [orderId],
+      );
+      expect(quarantine.rows.map((row) => row.field_name)).to.include("pallets");
+      expect(quarantine.rows.map((row) => row.field_name)).to.include("backorder_lines");
+    } finally {
+      await pool.query("DELETE FROM receiving_orders WHERE id = $1", [orderId]);
+      await pool.end();
+    }
+  });
+
   it("does not confirm an adjustment from another division", async function () {
     if (!usesPostgres()) this.skip();
     const adjustmentId = createId();
@@ -695,6 +787,80 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
     expect(after.inventoryItems.length).to.equal(before.inventoryItems.length - 1);
     expect(after.locations.length).to.equal(before.locations.length);
     expect(after.users.length).to.equal(before.users.length);
+  });
+
+  it("deletes receiving orders, purchase orders, and site transfers without touching the log", async function () {
+    if (!usesPostgres()) this.skip();
+    const before = await readFromPostgres({ transactionLimit: null });
+    const logCount = before.transactions.length;
+    const receiving = before.receivingOrders[0];
+    const purchase = before.purchaseOrders[0];
+    const transfer = before.siteTransfers?.[0];
+    if (!receiving && !purchase && !transfer) this.skip();
+    await updatePostgres((system) => {
+      if (receiving) {
+        system.receivingOrders = system.receivingOrders.filter((row) => row.id !== receiving.id);
+      }
+      if (purchase) {
+        system.purchaseOrders = system.purchaseOrders.filter((row) => row.id !== purchase.id);
+      }
+      if (transfer) {
+        system.siteTransfers = (system.siteTransfers ?? []).filter((row) => row.id !== transfer.id);
+      }
+    });
+    const after = await readFromPostgres({ transactionLimit: null });
+    if (receiving) expect(after.receivingOrders.some((row) => row.id === receiving.id)).to.equal(false);
+    if (purchase) expect(after.purchaseOrders.some((row) => row.id === purchase.id)).to.equal(false);
+    if (transfer) expect((after.siteTransfers ?? []).some((row) => row.id === transfer.id)).to.equal(false);
+    expect(after.transactions.length).to.equal(logCount);
+    await updatePostgres((system) => {
+      if (receiving && !system.receivingOrders.some((row) => row.id === receiving.id)) {
+        system.receivingOrders.push(receiving);
+      }
+      if (purchase && !system.purchaseOrders.some((row) => row.id === purchase.id)) {
+        system.purchaseOrders.push(purchase);
+      }
+      if (transfer && !(system.siteTransfers ?? []).some((row) => row.id === transfer.id)) {
+        system.siteTransfers = [...(system.siteTransfers ?? []), transfer];
+      }
+    });
+  });
+
+  it("deactivates a missing user and keeps log rows after a location delete", async function () {
+    if (!usesPostgres()) this.skip();
+    const before = await readFromPostgres({ transactionLimit: null });
+    const user = before.users.find((row) => row.isActive && row.role !== "manager");
+    const location = before.locations.find(
+      (row) =>
+        !before.inventoryItems.some((item) => item.locationId === row.id) &&
+        before.transactions.some((txn) => txn.locationId === row.id),
+    );
+    if (!user) this.skip();
+    await updatePostgres((system) => {
+      system.users = system.users.filter((row) => row.id !== user!.id);
+    });
+    const pool = createPool(unpooledDatabaseUrl()!);
+    try {
+      const stored = await pool.query<{ is_active: boolean }>(
+        "SELECT is_active FROM users WHERE id = $1",
+        [user!.id],
+      );
+      expect(stored.rows[0]?.is_active).to.equal(false);
+      if (location) {
+        const logId = before.transactions.find((txn) => txn.locationId === location.id)?.id;
+        await updatePostgres((system) => {
+          system.locations = system.locations.filter((row) => row.id !== location.id);
+        });
+        const kept = await pool.query("SELECT id FROM inventory_transactions WHERE id = $1", [logId]);
+        expect(kept.rowCount).to.equal(1);
+        await updatePostgres((system) => {
+          if (!system.locations.some((row) => row.id === location.id)) system.locations.push(location);
+        });
+      }
+    } finally {
+      await pool.query("UPDATE users SET is_active = true WHERE id = $1", [user!.id]);
+      await pool.end();
+    }
   });
 
   it("round-trips a targeted save without dropping allocations or plates", async function () {
@@ -859,6 +1025,114 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
         await saveSystem(saveClient, system);
       } finally {
         saveClient.release();
+      }
+    } finally {
+      await pool.end();
+      const cleanup = createPool(adminUrl.toString());
+      try {
+        await cleanup.query(`DROP DATABASE IF EXISTS ${dbName}`);
+      } finally {
+        await cleanup.end();
+      }
+    }
+  });
+
+  it("flags a merged line whose cartons did not match before the merge", async function () {
+    if (!usesPostgres()) this.skip();
+    const base = unpooledDatabaseUrl();
+    if (!base) throw new Error("DATABASE_URL required");
+    const adminUrl = new URL(base);
+    adminUrl.pathname = "/postgres";
+    const dbName = `saltbox_dup_mix_${process.pid}`;
+    const admin = createPool(adminUrl.toString());
+    try {
+      await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } finally {
+      await admin.end();
+    }
+    const upgradeUrl = new URL(base);
+    upgradeUrl.pathname = `/${dbName}`;
+    const pool = createPool(upgradeUrl.toString());
+    const roomId = createId();
+    const locationId = createId();
+    const keeperId = createId();
+    const mixedId = createId();
+    try {
+      const { MIGRATIONS } = await import("@/backend/server/db");
+      const { readFile } = await import("node:fs/promises");
+      const client = await pool.connect();
+      try {
+        await client.query(`
+          CREATE TABLE IF NOT EXISTS schema_migrations (
+            id TEXT PRIMARY KEY,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+          )
+        `);
+        for (const migration of MIGRATIONS) {
+          if (/^0(2[2-9]|3[0-9])_/.test(migration.id)) continue;
+          const sql = await readFile(path.join(process.cwd(), "backend/db", migration.file), "utf8");
+          await client.query(sql);
+          await client.query("INSERT INTO schema_migrations (id) VALUES ($1)", [migration.id]);
+        }
+        await client.query(
+          `INSERT INTO rooms (id, name, division) VALUES ($1, 'Mix', 'hyperscale')`,
+          [roomId],
+        );
+        await client.query(
+          `INSERT INTO locations (id, code, room_id, division) VALUES ($1, 'M-01-01', $2, 'hyperscale')`,
+          [locationId, roomId],
+        );
+        await client.query(
+          `INSERT INTO inventory_items (
+             id, sku, upc, batch, location_id, quantity, description, division, cartons, updated_at
+           ) VALUES
+             ($1, 'FX-DUP-MIX', '111', 'B1', $3, 10, 'Cable', 'hyperscale', $4::jsonb, '2026-01-01T00:00:00Z'),
+             ($2, 'FX-DUP-MIX', '111', 'B1', $3, 15, 'Cable', 'hyperscale', $5::jsonb, '2026-01-02T00:00:00Z')`,
+          [
+            keeperId,
+            mixedId,
+            locationId,
+            JSON.stringify([{ licensePlateNumber: "00000011", quantity: 15 }]),
+            JSON.stringify([{ licensePlateNumber: "00000012", quantity: 10 }]),
+          ],
+        );
+      } finally {
+        client.release();
+      }
+
+      await ensureDatabase(pool, { migrate: true });
+      const merged = await pool.query<{ id: string; quantity: number; cartons: unknown }>(
+        "SELECT id, quantity, cartons FROM inventory_items WHERE sku = 'FX-DUP-MIX'",
+      );
+      expect(merged.rowCount).to.equal(1);
+      expect(merged.rows[0]?.id).to.equal(keeperId);
+      expect(merged.rows[0]?.quantity).to.equal(25);
+      const flag = await pool.query<{
+        inventory_item_id: string;
+        quantity: number;
+        carton_quantity: number;
+      }>(
+        `SELECT inventory_item_id, quantity, carton_quantity
+         FROM inventory_carton_mismatch_flags
+         WHERE inventory_item_id = $1`,
+        [keeperId],
+      );
+      expect(flag.rowCount).to.equal(1);
+      expect(flag.rows[0]?.quantity).to.not.equal(flag.rows[0]?.carton_quantity);
+      const loadClient = await pool.connect();
+      try {
+        const loaded = await loadSystem(loadClient, { overlaySiteDatabases: false });
+        const keeper = loaded.inventoryItems.find((item) => item.id === keeperId);
+        expect(keeper).to.not.equal(undefined);
+        expect(flag.rows[0]?.quantity).to.not.equal(flag.rows[0]?.carton_quantity);
+        const archived = await pool.query(
+          "SELECT id FROM inventory_items_duplicate_archive WHERE id = $1",
+          [mixedId],
+        );
+        expect(archived.rowCount).to.equal(1);
+      } finally {
+        loadClient.release();
       }
     } finally {
       await pool.end();

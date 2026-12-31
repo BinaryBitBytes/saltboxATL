@@ -594,7 +594,7 @@ export async function saveSystemDiff(
         order.pallets ?? [],
         (original) => parseStoredPalletsResult(original).value,
         (original) => parseStoredPalletsResult(original).invalid,
-      )) ?? [];
+      ));
     const backorder =
       (await payloadForSave(
         client,
@@ -604,7 +604,7 @@ export async function saveSystemDiff(
         order.backorderLines ?? [],
         (original) => parseBackorderLinesResult(original).value ?? [],
         (original) => parseBackorderLinesResult(original).invalid,
-      )) ?? [];
+      ));
     await client.query(
       `INSERT INTO receiving_orders (
          id, po_number, received_at, vendor, order_number, carrier_inbound,
@@ -636,9 +636,9 @@ export async function saveSystemDiff(
         await statusForSave(client, "receiving_orders", order.id, order.status, RECEIVING_STATUSES),
         order.isPartialed, order.partialedAt ?? null, order.partialedBy ?? null,
         order.reopenedAt ?? null, order.reopenedBy ?? null, order.workingPalletId,
-        JSON.stringify(pallets), order.notes ?? null, order.createdAt ?? null,
+        JSON.stringify(pallets === undefined ? [] : pallets), order.notes ?? null, order.createdAt ?? null,
         order.updatedAt ?? null, order.createdBy ?? null, asDivision(order.division),
-        order.intake ?? null, JSON.stringify(backorder),
+        order.intake ?? null, JSON.stringify(backorder === undefined ? [] : backorder),
         !RECEIVING_STATUSES.has(order.status),
       ],
     );
@@ -691,7 +691,7 @@ export async function saveSystemDiff(
         order.pallets ?? [],
         (original) => parseStoredPalletsResult(original).value,
         (original) => parseStoredPalletsResult(original).invalid,
-      )) ?? [];
+      ));
     const delivery = await payloadForSave(
       client,
       "shipping_orders",
@@ -729,7 +729,7 @@ export async function saveSystemDiff(
         order.shipperName, order.loadPalletCount, order.waitingOnItems,
         JSON.stringify(order.itemsInJeopardy ?? []),
         status ?? order.status,
-        JSON.stringify(pallets),
+        JSON.stringify(pallets === undefined ? [] : pallets),
         order.notes ?? null,
         delivery == null ? null : JSON.stringify(delivery),
         order.createdAt ?? null, order.updatedAt ?? null, order.createdBy ?? null,
@@ -937,24 +937,7 @@ export async function saveSystemDiff(
     );
   }
 
-  await client.query(
-    `DELETE FROM inventory_json_quarantine AS quarantine
-     WHERE (owner_table = 'inventory_items' AND NOT EXISTS (
-       SELECT 1 FROM inventory_items WHERE id = quarantine.owner_id
-     ))
-     OR (owner_table = 'receiving_orders' AND NOT EXISTS (
-       SELECT 1 FROM receiving_orders WHERE id = quarantine.owner_id
-     ))
-     OR (owner_table = 'shipping_orders' AND NOT EXISTS (
-       SELECT 1 FROM shipping_orders WHERE id = quarantine.owner_id
-     ))
-     OR (owner_table = 'purchase_orders' AND NOT EXISTS (
-       SELECT 1 FROM purchase_orders WHERE id = quarantine.owner_id
-     ))
-     OR (owner_table = 'purchase_documents' AND NOT EXISTS (
-       SELECT 1 FROM purchase_documents WHERE id = quarantine.owner_id
-     ))`,
-  );
+  // Superseded quarantine rows stay after the owner is deleted. They are history.
 
   const referencedSites = await client.query<{ site_id: string }>(
     `SELECT DISTINCT site_id FROM inventory_transactions

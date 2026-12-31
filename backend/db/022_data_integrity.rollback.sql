@@ -1,5 +1,6 @@
 -- Forward-fix / rollback notes for 022_data_integrity, 023_legacy_transaction_types,
--- 024_actor_and_legacy_types, 025_preserve_originals, and 026_site_scope_and_indexes.
+-- 024_actor_and_legacy_types, 025_preserve_originals, 026_site_scope_and_indexes,
+-- and 027_merge_carton_mismatch_flags.
 --
 -- Preferred rollback after a failed upgrade:
 -- 1. Stop the app.
@@ -49,5 +50,6 @@ DROP INDEX IF EXISTS inventory_transactions_division_site_idx;
 --   '023_legacy_transaction_types',
 --   '024_actor_and_legacy_types',
 --   '025_preserve_originals',
---   '026_site_scope_and_indexes'
+--   '026_site_scope_and_indexes',
+--   '027_merge_carton_mismatch_flags'
 -- );

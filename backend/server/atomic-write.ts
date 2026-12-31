@@ -89,7 +89,6 @@ export async function commitFilesAtomic(
       await rename(file.tempPath, file.path);
       renamed.push(file);
     }
-    await unlink(journalPath).catch(() => undefined);
     const directories = new Set(staged.map((file) => path.dirname(file.path)));
     for (const directory of directories) {
       const handle = await open(directory, "r");
@@ -99,6 +98,7 @@ export async function commitFilesAtomic(
         await handle.close();
       }
     }
+    await unlink(journalPath).catch(() => undefined);
     void renamed;
   } catch (error) {
     for (const file of staged) {

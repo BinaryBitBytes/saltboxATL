@@ -175,6 +175,41 @@ BEGIN
   END IF;
 END $$;
 
+-- Flag carton mismatches on every source line before duplicates are folded.
+-- A later merge can concatenate cartons so the keeper totals match even when
+-- a source line, such as quantity 15 with a carton sum of 10, did not.
+INSERT INTO inventory_carton_mismatch_flags (inventory_item_id, sku, quantity, carton_quantity)
+SELECT
+  item.id,
+  item.sku,
+  item.quantity,
+  COALESCE((
+    SELECT SUM(
+      CASE
+        WHEN carton->>'quantity' ~ '^-?[0-9]+$' THEN (carton->>'quantity')::int
+        ELSE 0
+      END
+    )
+    FROM jsonb_array_elements(item.cartons) AS carton
+  ), 0)
+FROM inventory_items AS item
+WHERE jsonb_typeof(COALESCE(item.cartons, '[]'::jsonb)) = 'array'
+  AND jsonb_array_length(COALESCE(item.cartons, '[]'::jsonb)) > 0
+  AND (
+    EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(item.cartons) AS carton
+      WHERE carton->>'quantity' IS NULL
+         OR carton->>'quantity' !~ '^-?[0-9]+$'
+    )
+    OR COALESCE((
+      SELECT SUM((carton->>'quantity')::int)
+      FROM jsonb_array_elements(item.cartons) AS carton
+      WHERE carton->>'quantity' ~ '^-?[0-9]+$'
+    ), 0) <> item.quantity
+  )
+ON CONFLICT (inventory_item_id) DO NOTHING;
+
 WITH ranked AS (
   SELECT
     id,
@@ -310,6 +345,24 @@ WHERE extra.id IN (SELECT id FROM inventory_items_duplicate_archive)
 DELETE FROM inventory_items AS item
 WHERE EXISTS (
   SELECT 1 FROM inventory_items_duplicate_archive AS archived WHERE archived.id = item.id
+);
+
+-- Keep the pre-merge mismatch on the surviving keeper. The source row is gone.
+INSERT INTO inventory_carton_mismatch_flags (inventory_item_id, sku, quantity, carton_quantity)
+SELECT
+  logged.keeper_id,
+  flags.sku,
+  flags.quantity,
+  flags.carton_quantity
+FROM inventory_carton_mismatch_flags AS flags
+JOIN inventory_duplicate_merge_log AS logged
+  ON logged.merged_id = flags.inventory_item_id
+WHERE logged.merged_id <> logged.keeper_id
+ON CONFLICT (inventory_item_id) DO NOTHING;
+
+DELETE FROM inventory_carton_mismatch_flags AS flags
+WHERE NOT EXISTS (
+  SELECT 1 FROM inventory_items AS item WHERE item.id = flags.inventory_item_id
 );
 
 -- Keep site JSONB payloads aligned with the normalized merge so the next save

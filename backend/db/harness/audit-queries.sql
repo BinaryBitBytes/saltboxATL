@@ -1459,9 +1459,9 @@ ORDER BY database_name, collection, record_id, field;
 
 -- 6h. Quantity delta if migration 022 folds duplicate stock into the keeper
 -- Informational. Approve the projected total before migrating.
--- Table duplicates add every non-keeper quantity. Site-JSON-only rows add a
--- quantity only when the JSON id is absent from inventory_items and the stock
--- key matches a live row, which is the fold 022 performs.
+-- Table duplicates add every non-keeper quantity. Site-JSON-only matches are
+-- labeled separately and are not included in quantity_delta, because 022 flags
+-- them for review and does not add their quantity to the live row.
 WITH ranked AS (
   SELECT
     quantity,
@@ -1501,8 +1501,7 @@ SELECT
   (SELECT COALESCE(SUM(quantity), 0) FROM ranked WHERE rank > 1) AS table_duplicate_quantity,
   (SELECT COALESCE(SUM(quantity), 0) FROM json_only) AS site_json_only_duplicate_quantity,
   (SELECT COALESCE(SUM(quantity), 0) FROM inventory_items)
-    + (SELECT COALESCE(SUM(quantity), 0) FROM ranked WHERE rank > 1)
-    + (SELECT COALESCE(SUM(quantity), 0) FROM json_only) AS projected_quantity,
+    + (SELECT COALESCE(SUM(quantity), 0) FROM ranked WHERE rank > 1) AS projected_quantity,
   (SELECT COALESCE(SUM(quantity), 0) FROM ranked WHERE rank > 1) AS quantity_delta;
 
 -- Not defined in the reviewed schema:

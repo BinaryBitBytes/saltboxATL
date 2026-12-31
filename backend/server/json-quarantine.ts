@@ -85,14 +85,14 @@ export async function captureJsonQuarantine(raw: unknown): Promise<void> {
       const record = row as Record<string, unknown>;
       if (typeof record.id !== "string") continue;
       for (const field of fields) {
-        if (field.invalid(record[field.name] ?? record[field.name === "backorderLines" ? "backorder_lines" : field.name])) {
-          remember(
-            entries,
-            ownerTable,
-            record.id,
-            field.name,
-            record[field.name] ?? record.backorder_lines,
-          );
+        const value =
+          field.name in record
+            ? record[field.name]
+            : field.name === "backorderLines"
+              ? record.backorder_lines
+              : undefined;
+        if (field.invalid(value)) {
+          remember(entries, ownerTable, record.id, field.name, value);
         }
       }
     }

@@ -130,6 +130,7 @@ export function parseStoredPalletsResult(raw: unknown): StoredJsonParse<Pallet[]
 export function parseBackorderLinesResult(
   raw: unknown,
 ): StoredJsonParse<ReceivingOrder["backorderLines"]> {
+  // A missing field is an empty list. JSON null is stored data and must be quarantined.
   if (raw === undefined) return { value: [], invalid: false };
   if (raw === null || !Array.isArray(raw)) {
     return {

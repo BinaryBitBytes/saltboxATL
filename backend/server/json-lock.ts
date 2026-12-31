@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 
@@ -24,8 +25,7 @@ function processAlive(pid: number): boolean {
 async function reclaimDeadLock(lockPath: string): Promise<void> {
   const raw = await readFile(lockPath, "utf8").catch(() => "");
   const pid = Number(raw.trim().split(/\s+/)[0]);
-  if (pid && processAlive(pid)) return;
-  if (!pid) return;
+  if (!pid || processAlive(pid)) return;
   await unlink(lockPath).catch(() => undefined);
 }
 
@@ -34,12 +34,13 @@ export async function withJsonFileLock<T>(run: () => Promise<T>): Promise<T> {
   if (lockScope.getStore()) return run();
   await mkdir(jsonDataDir(), { recursive: true });
   const lockPath = path.join(jsonDataDir(), ".inventory.lock");
+  const token = randomUUID();
   const started = Date.now();
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   while (!handle) {
     try {
       handle = await open(lockPath, "wx");
-      await handle.writeFile(`${process.pid}\n`, "utf8");
+      await handle.writeFile(`${process.pid} ${token}\n`, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       await reclaimDeadLock(lockPath);
@@ -54,7 +55,7 @@ export async function withJsonFileLock<T>(run: () => Promise<T>): Promise<T> {
   } finally {
     await handle.close();
     const raw = await readFile(lockPath, "utf8").catch(() => "");
-    if (raw.trim().split(/\s+/)[0] === String(process.pid)) {
+    if (raw.trim().split(/\s+/)[1] === token) {
       await unlink(lockPath).catch(() => undefined);
     }
   }

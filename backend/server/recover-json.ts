@@ -42,7 +42,9 @@ export function recoverInventoryJson(raw: unknown): InventorySystem {
       const order = asRecord(entry);
       if (!order) return entry;
       const pallets = parseStoredPalletsResult(order.pallets);
-      const backorder = parseBackorderLinesResult(order.backorderLines ?? order.backorder_lines);
+      const backorder = parseBackorderLinesResult(
+        "backorderLines" in order ? order.backorderLines : order.backorder_lines,
+      );
       const status = ReceivingOrderStatusSchema.safeParse(order.status);
       if (pallets.invalid || backorder.invalid || !status.success) {
         console.error("Flagged invalid receiving JSON.", {
