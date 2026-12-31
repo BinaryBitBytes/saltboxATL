@@ -40,7 +40,9 @@ export async function persistToJson(
   } else if (system.storeVersion == null) {
     system = { ...system, storeVersion: 1 };
   }
-  await writeFileAtomic(jsonDataPath(), `${JSON.stringify(system, null, 2)}\n`);
+  const { restoreJsonQuarantine } = await import("@/backend/server/json-quarantine");
+  const restored = await restoreJsonQuarantine(system);
+  await writeFileAtomic(jsonDataPath(), `${JSON.stringify(restored, null, 2)}\n`);
 }
 
 export async function readJsonFile(): Promise<InventorySystem | null> {
@@ -54,6 +56,8 @@ export async function readJsonFile(): Promise<InventorySystem | null> {
       return InventorySystemSchema.parse(json);
     } catch (error) {
       console.error("Recovering readable JSON inventory after a validation failure.", error);
+      const { captureJsonQuarantine } = await import("@/backend/server/json-quarantine");
+      await captureJsonQuarantine(json);
       return recoverInventoryJson(json);
     }
   } catch (error) {

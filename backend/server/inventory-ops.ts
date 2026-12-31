@@ -73,16 +73,19 @@ export function recountPallet(pallet: Pallet): Pallet {
   };
 }
 
-function itemMap(items: InventoryItem[]) {
+function itemMap(items: InventoryItem[], key?: string) {
   const map = new Map<string, InventoryItem>();
+  const duplicates = new Set<string>();
   for (const item of items) {
-    const key = inventoryKey(item.sku, item.batch, item.locationId);
-    if (map.has(key)) {
-      throw new Error(
-        `Duplicate inventory lines share SKU ${item.sku}, batch ${item.batch ?? ""}, and location ${item.locationId}.`,
-      );
-    }
-    map.set(key, item);
+    const itemKey = inventoryKey(item.sku, item.batch, item.locationId);
+    if (map.has(itemKey)) duplicates.add(itemKey);
+    map.set(itemKey, item);
+  }
+  if (key && duplicates.has(key)) {
+    const item = map.get(key);
+    throw new Error(
+      `Duplicate inventory lines share SKU ${item?.sku ?? ""}, batch ${item?.batch ?? ""}, and location ${item?.locationId ?? ""}.`,
+    );
   }
   return map;
 }
@@ -107,8 +110,8 @@ export function addQuantity(
     batch: normalizeBatch(input.batch),
     upc: normalizeUpc(input.upc),
   };
-  const map = itemMap(items);
   const key = inventoryKey(input.sku, input.batch, input.locationId);
+  const map = itemMap(items, key);
   const existing = map.get(key);
 
   if (existing) {
@@ -125,9 +128,8 @@ export function addQuantity(
       },
       input.details,
     );
-    map.set(key, next);
     return {
-      items: [...map.values()],
+      items: items.map((item) => (item.id === next.id ? next : item)),
       change: {
         inventoryItemId: next.id,
         sku: next.sku,
@@ -159,9 +161,8 @@ export function addQuantity(
     },
     input.details,
   );
-  map.set(key, created);
   return {
-    items: [...map.values()],
+    items: [...items, created],
     change: {
       inventoryItemId: created.id,
       sku: created.sku,
@@ -233,8 +234,8 @@ export function setOnHandQuantity(
     batch: normalizeBatch(input.batch),
     upc: normalizeUpc(input.upc),
   };
-  const map = itemMap(items);
   const key = inventoryKey(input.sku, input.batch, input.locationId);
+  const map = itemMap(items, key);
   const existing = map.get(key);
 
   if (!existing) {
@@ -258,9 +259,8 @@ export function setOnHandQuantity(
       },
       input.details,
     );
-    map.set(key, created);
     return {
-      items: [...map.values()],
+      items: [...items, created],
       change: {
         inventoryItemId: created.id,
         sku: created.sku,
@@ -293,9 +293,8 @@ export function setOnHandQuantity(
     },
     input.details,
   );
-  map.set(key, next);
   return {
-    items: [...map.values()],
+    items: items.map((item) => (item.id === next.id ? next : item)),
     change: {
       inventoryItemId: next.id,
       sku: next.sku,

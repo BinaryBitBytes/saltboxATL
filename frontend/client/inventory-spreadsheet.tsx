@@ -54,11 +54,6 @@ export function InventorySpreadsheetCard({
   const confirmationTotal = Math.abs(result?.unitsDelta ?? 0);
 
   useEffect(() => {
-    if (!state) return;
-    setFileEpoch((epoch) => epoch + 1);
-  }, [state]);
-
-  useEffect(() => {
     if (!result?.importId) return;
     void queryClient.invalidateQueries({ queryKey: ["inventory"] });
     void queryClient.invalidateQueries({ queryKey: ["transactions"] });
@@ -88,7 +83,11 @@ export function InventorySpreadsheetCard({
           </Button>
         </div>
         {canImport ? (
-          <form action={formAction} className="grid gap-3 border-t border-border pt-3">
+          <form
+            action={formAction}
+            className="grid gap-3 border-t border-border pt-3"
+            onSubmit={() => setFileEpoch((epoch) => epoch + 1)}
+          >
             <p className="text-xs text-muted-foreground"><T>Save workbooks as CSV UTF-8, or paste rows copied from Excel. Format SKU, UPC, and Location as text so leading zeros are kept.</T></p>
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="CSV file" htmlFor="inventory-spreadsheet">

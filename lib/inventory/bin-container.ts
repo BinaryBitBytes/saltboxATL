@@ -196,7 +196,7 @@ export function cartonMismatch(
   },
 ): { sku?: string; quantity: number; cartonQuantity: number } | null {
   if (!item.cartons || item.cartons.length === 0) {
-    return item.quantity === 0 ? null : null;
+    return null;
   }
   const cartonQuantity = cartonQuantityTotal(item.cartons);
   if (cartonQuantity === item.quantity) return null;

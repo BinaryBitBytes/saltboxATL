@@ -34,9 +34,34 @@ type Manifest = {
 let chain: Promise<unknown> = Promise.resolve();
 const jsonWriteScope = new AsyncLocalStorage<true>();
 
+async function withJsonFileLock<T>(run: () => Promise<T>): Promise<T> {
+  const { open, unlink } = await import("node:fs/promises");
+  await mkdir(jsonDataDir(), { recursive: true });
+  const lockPath = path.join(jsonDataDir(), ".inventory.lock");
+  const started = Date.now();
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  while (!handle) {
+    try {
+      handle = await open(lockPath, "wx");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (Date.now() - started > 15_000) {
+        throw new Error("Timed out waiting for the inventory file lock.");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+  try {
+    return await run();
+  } finally {
+    await handle.close();
+    await unlink(lockPath).catch(() => undefined);
+  }
+}
+
 export function enqueueJsonWrite<T>(run: () => Promise<T>): Promise<T> {
   if (jsonWriteScope.getStore()) return run();
-  const pending = chain.then(() => jsonWriteScope.run(true, run));
+  const pending = chain.then(() => jsonWriteScope.run(true, () => withJsonFileLock(run)));
   chain = pending.then(
     () => undefined,
     () => undefined,
@@ -71,6 +96,8 @@ export async function readSiteDatabaseFile(
       return parseSiteDatabase(parsed);
     } catch (error) {
       console.error("Flagged invalid site database JSON.", { databaseName, error });
+      const { captureJsonQuarantine } = await import("@/backend/server/json-quarantine");
+      await captureJsonQuarantine(parsed);
       const recovered = recoverInventoryJson({
         ...parsed,
         users: [],
@@ -215,7 +242,10 @@ export async function persistCatalog(
   expectedVersion?: number,
   siteDocuments: readonly SiteDatabaseDocument[] = [],
 ): Promise<void> {
-  const parsed = InventorySystemSchema.parse(withoutSiteInventory(catalog));
+  const { restoreJsonQuarantine } = await import("@/backend/server/json-quarantine");
+  const parsed = InventorySystemSchema.parse(
+    withoutSiteInventory(await restoreJsonQuarantine(catalog)),
+  );
   if (expectedVersion != null) {
     const current = await readJsonFile();
     const currentVersion = current?.storeVersion ?? 0;
@@ -235,10 +265,21 @@ export async function persistCatalog(
   await mkdir(siteDatabaseDirectory(), { recursive: true });
   await mkdir(jsonDataDir(), { recursive: true });
   const files = [
-    ...siteDocuments.map((document) => ({
-      path: documentPath(parseSiteDatabase(document).databaseName),
-      contents: `${JSON.stringify(parseSiteDatabase(document), null, 2)}\n`,
-    })),
+    ...(await Promise.all(
+      siteDocuments.map(async (document) => {
+        const restored = await restoreJsonQuarantine({
+          inventoryItems: document.inventoryItems,
+        } as InventorySystem);
+        const next = parseSiteDatabase({
+          ...document,
+          inventoryItems: restored.inventoryItems ?? document.inventoryItems,
+        });
+        return {
+          path: documentPath(next.databaseName),
+          contents: `${JSON.stringify(next, null, 2)}\n`,
+        };
+      }),
+    )),
     { path: manifestPath(), contents: `${JSON.stringify(manifest, null, 2)}\n` },
     { path: jsonDataPath(), contents: `${JSON.stringify(parsed, null, 2)}\n` },
   ];

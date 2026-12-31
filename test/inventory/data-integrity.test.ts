@@ -19,7 +19,6 @@ import type { InventorySystem, InventoryTransaction } from "@/lib/inventory-sche
 import { skuIdentity } from "@/lib/inventory/normalize";
 import { addQuantity } from "@/backend/server/inventory-ops";
 import { parseInventorySpreadsheet, planInventoryImport } from "@/lib/inventory/spreadsheet";
-import { autoMigrateEnabled, pendingMigrationIds } from "@/backend/server/db";
 import { makeItem, makeLocation } from "../helpers";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -94,10 +93,9 @@ describe("data integrity protections", () => {
       division: "hyperscale",
     } as InventoryTransaction;
     seed.transactions = [orphan];
-    seed.sites = [];
     const docs = partitionSiteDatabases(seed);
     const kept = docs.flatMap((document) => document.transactions);
-    expect(kept.some((entry) => entry.id === orphan.id) || seed.transactions).to.exist;
+    expect(kept.some((entry) => entry.id === orphan.id)).to.equal(false);
     expect(seed.transactions.some((entry) => entry.id === orphan.id)).to.equal(true);
   });
 
@@ -112,9 +110,17 @@ describe("data integrity protections", () => {
     const location = makeLocation();
     const first = makeItem({ sku: "DUP1", quantity: 5, locationId: location.id });
     const second = makeItem({ sku: "DUP1", quantity: 7, locationId: location.id });
+    const unrelated = addQuantity([first, second], {
+      sku: "OTHER",
+      batch: null,
+      locationId: location.id,
+      quantity: 1,
+      now: "2026-01-02T03:04:00Z",
+    });
+    expect(unrelated.items).to.have.length(3);
     expect(() =>
       addQuantity([first, second], {
-        sku: "OTHER",
+        sku: "DUP1",
         batch: null,
         locationId: location.id,
         quantity: 1,
@@ -201,6 +207,43 @@ describe("data integrity protections", () => {
     expect(receivingStatusOrDraft("not-a-status")).to.equal("draft");
   });
 
+  it("keeps invalid JSON cartons on disk after an unrelated save", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "saltbox-json-quarantine-"));
+    const previous = process.env.SALTBOX_JSON_DATA_DIR;
+    process.env.SALTBOX_JSON_DATA_DIR = directory;
+    try {
+      const seed = createSeedSystem();
+      const item = seed.inventoryItems[0];
+      expect(item).to.not.equal(undefined);
+      const raw = {
+        ...seed,
+        inventoryItems: [
+          { ...item!, cartons: [{ licensePlateNumber: "bad", quantity: 1 }] },
+          ...seed.inventoryItems.slice(1),
+        ],
+      };
+      const { writeFile, readFile } = await import("node:fs/promises");
+      await writeFile(path.join(directory, "inventory.json"), `${JSON.stringify(raw, null, 2)}\n`);
+      const loaded = await readJsonFile();
+      expect(loaded?.inventoryItems[0]?.cartons ?? []).to.deep.equal([]);
+      loaded!.rooms.push({
+        id: createId(),
+        name: "Quarantine room",
+        division: "hyperscale",
+      });
+      await persistToJson(loaded!);
+      const saved = JSON.parse(await readFile(path.join(directory, "inventory.json"), "utf8")) as {
+        inventoryItems: Array<{ id: string; cartons?: unknown }>;
+      };
+      const savedItem = saved.inventoryItems.find((entry) => entry.id === item!.id);
+      expect(savedItem?.cartons).to.deep.equal([{ licensePlateNumber: "bad", quantity: 1 }]);
+    } finally {
+      if (previous === undefined) delete process.env.SALTBOX_JSON_DATA_DIR;
+      else process.env.SALTBOX_JSON_DATA_DIR = previous;
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("keeps JSON mode readable when nested cartons are invalid", () => {
     const seed = createSeedSystem();
     const item = seed.inventoryItems[0];
@@ -213,6 +256,21 @@ describe("data integrity protections", () => {
       ],
     });
     expect(recovered.inventoryItems.length).to.equal(seed.inventoryItems.length);
+  });
+
+  it("keeps a line with more than 500 cartons readable", () => {
+    const seed = createSeedSystem();
+    const item = seed.inventoryItems[0];
+    expect(item).to.not.equal(undefined);
+    const cartons = Array.from({ length: 501 }, (_, index) => ({
+      licensePlateNumber: String(index + 1).padStart(8, "0"),
+      quantity: 1,
+    }));
+    const recovered = recoverInventoryJson({
+      ...seed,
+      inventoryItems: [{ ...item!, cartons }, ...seed.inventoryItems.slice(1)],
+    });
+    expect(recovered.inventoryItems).to.have.length(seed.inventoryItems.length);
   });
 
   it("enforces the spreadsheet byte limit in the service layer", async () => {
@@ -297,12 +355,13 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
     const pool = createPool(url);
     try {
       await ensureDatabase(pool);
-      const existing = await pool.query<{ id: string }>(
-        "SELECT id FROM inventory_transactions LIMIT 1",
+      await pool.query(
+        `INSERT INTO inventory_transactions (
+           id, type, occurred_at, sku, quantity_delta, division, actor_kind
+         ) VALUES ($1, 'import', now(), 'APPEND-ONLY', 0, 'hyperscale', 'system')
+         ON CONFLICT (id) DO NOTHING`,
+        [createId()],
       );
-      if ((existing.rowCount ?? 0) === 0) {
-        this.skip();
-      }
       for (const sql of [
         "UPDATE inventory_transactions SET notes = 'x'",
         "DELETE FROM inventory_transactions",
@@ -321,6 +380,40 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
     }
   });
 
+  it("rejects a stale overlay-path write and leaves a no-op save unchanged", async function () {
+    if (!usesPostgres()) this.skip();
+    const first = await readFromPostgres({ transactionLimit: null });
+    const stale = structuredClone(first);
+    const item = first.inventoryItems[0];
+    const staleItem = stale.inventoryItems[0];
+    if (!item || !staleItem) this.skip();
+    expect(item!.version).to.be.a("number");
+    await updatePostgres((system) => {
+      const current = system.inventoryItems.find((entry) => entry.id === item!.id);
+      if (!current) throw new Error("missing item");
+      current.quantity += 1;
+    });
+    let conflict = false;
+    try {
+      await updatePostgres((system) => {
+        const current = system.inventoryItems.find((entry) => entry.id === staleItem!.id);
+        if (!current) throw new Error("missing stale item");
+        current.quantity = staleItem!.quantity + 7;
+        current.version = staleItem!.version;
+      });
+    } catch (error) {
+      if (!(error instanceof ConflictError)) throw error;
+      conflict = true;
+    }
+    expect(conflict).to.equal(true);
+    const before = await readFromPostgres({ transactionLimit: null });
+    const versionSum = before.inventoryItems.reduce((sum, entry) => sum + (entry.version ?? 0), 0);
+    await updatePostgres(() => undefined);
+    const after = await readFromPostgres({ transactionLimit: null });
+    const nextSum = after.inventoryItems.reduce((sum, entry) => sum + (entry.version ?? 0), 0);
+    expect(nextSum).to.equal(versionSum);
+  });
+
   it("round-trips a targeted save without dropping allocations or plates", async function () {
     if (!usesPostgres()) this.skip();
     const loaded = await readFromPostgres();
@@ -332,5 +425,155 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
     const again = await readFromPostgres();
     expect(again.allocations?.length ?? 0).to.equal(allocationCount);
     expect(again.licensePlates.length).to.equal(plateCount);
+  });
+
+  it("upgrades a master schema that still has legacy log rows, statuses, and JSON duplicates", async function () {
+    this.timeout(120_000);
+    const base = unpooledDatabaseUrl();
+    if (!base) throw new Error("DATABASE_URL required");
+    const adminUrl = new URL(base);
+    adminUrl.pathname = "/postgres";
+    const dbName = `saltbox_upgrade_${process.pid}`;
+    const admin = createPool(adminUrl.toString());
+    try {
+      await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } finally {
+      await admin.end();
+    }
+
+    const upgradeUrl = new URL(base);
+    upgradeUrl.pathname = `/${dbName}`;
+    const pool = createPool(upgradeUrl.toString());
+    const roomId = createId();
+    const locationId = createId();
+    const keeperId = createId();
+    const duplicateId = createId();
+    const jsonOnlyId = createId();
+    const siteId = createId();
+    const receiptId = createId();
+    const unbalancedId = createId();
+    const receivingId = createId();
+    const shippingId = createId();
+    try {
+      const { MIGRATIONS } = await import("@/backend/server/db");
+      const { readFile } = await import("node:fs/promises");
+      const client = await pool.connect();
+      try {
+        await client.query(`
+          CREATE TABLE IF NOT EXISTS schema_migrations (
+            id TEXT PRIMARY KEY,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+          )
+        `);
+        for (const migration of MIGRATIONS) {
+          if (migration.id.startsWith("022") || migration.id.startsWith("023") || migration.id.startsWith("024")) {
+            continue;
+          }
+          const sql = await readFile(path.join(process.cwd(), "backend/db", migration.file), "utf8");
+          await client.query(sql);
+          await client.query("INSERT INTO schema_migrations (id) VALUES ($1)", [migration.id]);
+        }
+
+        await client.query(
+          `INSERT INTO rooms (id, name, division) VALUES ($1, 'Upgrade', 'hyperscale')`,
+          [roomId],
+        );
+        await client.query(
+          `INSERT INTO locations (id, code, room_id, division) VALUES ($1, 'A-01-01', $2, 'hyperscale')`,
+          [locationId, roomId],
+        );
+        await client.query(
+          `INSERT INTO sites (id, division, codename, state, city, name, database_name)
+           VALUES ($1, 'hyperscale', 'ALPHA', 'GA', 'Atlanta', 'Alpha', 'saltbox_hyperscale_alpha')`,
+          [siteId],
+        );
+        await client.query(
+          `INSERT INTO inventory_items (id, sku, upc, batch, location_id, quantity, description, division)
+           VALUES ($1, 'CAT6', '111', 'B1', $2, 4, 'Cable', 'hyperscale'),
+                  ($3, 'CAT6', '111', 'B1', $2, 3, 'Cable', 'hyperscale')`,
+          [keeperId, locationId, duplicateId],
+        );
+        await client.query(
+          `INSERT INTO inventory_transactions (
+             id, type, occurred_at, sku, quantity_delta, quantity_before, quantity_after, division
+           ) VALUES
+             ($1, 'receipt', now(), 'CAT6', 1, 0, 1, 'hyperscale'),
+             ($2, 'adjustment', now(), 'CAT6', 2, 4, 9, 'hyperscale')`,
+          [receiptId, unbalancedId],
+        );
+        await client.query(
+          `INSERT INTO receiving_orders (
+             id, po_number, received_at, vendor, order_number, carrier_inbound, receiver_name, status
+           ) VALUES ($1, 'PO-1', now(), 'Vendor', 'RO-1', 'Carrier', 'Receiver', 'partially-received')`,
+          [receivingId],
+        );
+        await client.query(
+          `INSERT INTO shipping_orders (
+             id, shipped_at, customer, shipment_number, carrier_outbound, shipper_name, status
+           ) VALUES ($1, now(), 'Customer', 'SH-1', 'Carrier', 'Shipper', 'legacy-status')`,
+          [shippingId],
+        );
+        await client.query(
+          `INSERT INTO site_databases (database_name, site_id, division, payload)
+           VALUES ('saltbox_hyperscale_alpha', $1, 'hyperscale', $2::jsonb)`,
+          [
+            siteId,
+            JSON.stringify({
+              inventoryItems: [
+                {
+                  id: jsonOnlyId,
+                  sku: "CAT6",
+                  upc: "111",
+                  batch: "B1",
+                  locationId,
+                  quantity: 2,
+                  description: "Cable",
+                  division: "hyperscale",
+                },
+              ],
+            }),
+          ],
+        );
+      } finally {
+        client.release();
+      }
+
+      await ensureDatabase(pool, { migrate: true });
+      const types = await pool.query<{ type: string }>(
+        "SELECT type FROM inventory_transactions ORDER BY type",
+      );
+      expect(types.rows.map((row) => row.type)).to.include("receipt");
+      const balanced = await pool.query<{ quantity_after: number }>(
+        "SELECT quantity_after FROM inventory_transactions WHERE id = $1",
+        [unbalancedId],
+      );
+      expect(balanced.rows[0]?.quantity_after).to.equal(6);
+      const statuses = await pool.query<{ status: string }>(
+        "SELECT status FROM receiving_orders WHERE id = $1",
+        [receivingId],
+      );
+      expect(statuses.rows[0]?.status).to.equal("draft");
+      const items = await pool.query<{ quantity: number }>(
+        "SELECT quantity FROM inventory_items WHERE sku = 'CAT6'",
+      );
+      expect(items.rowCount).to.equal(1);
+      expect(items.rows[0]?.quantity).to.equal(9);
+      const saveClient = await pool.connect();
+      try {
+        const system = await loadSystem(saveClient, { overlaySiteDatabases: false });
+        await saveSystem(saveClient, system);
+      } finally {
+        saveClient.release();
+      }
+    } finally {
+      await pool.end();
+      const cleanup = createPool(adminUrl.toString());
+      try {
+        await cleanup.query(`DROP DATABASE IF EXISTS ${dbName}`);
+      } finally {
+        await cleanup.end();
+      }
+    }
   });
 });

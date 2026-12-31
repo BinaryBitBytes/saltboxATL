@@ -66,6 +66,8 @@ Use the pooled Neon URL for `DATABASE_URL` and the direct URL for `DATABASE_URL_
 
 Set `SALTBOX_REQUIRE_POSTGRES=true` in production so a missing or unreachable database fails closed. Leave it unset for local JSON mode, `npm run build`, and `next start` without Postgres.
 
+When `SALTBOX_REQUIRE_POSTGRES=true`, the app does not apply pending migrations on boot. Run `npm run db:migrate` during the deploy window. Set `SALTBOX_AUTO_MIGRATE=true` only if this environment should migrate itself. `SALTBOX_AUTO_MIGRATE=false` always disables runtime migration. If migrations are pending and runtime migration is off, `GET /api/health` returns HTTP 503 and names the pending migration ids.
+
 Check storage with `GET /api/health`. JSON mode returns HTTP 200. A configured database returns HTTP 200 when `SELECT 1` succeeds and HTTP 503 when Postgres is unreachable.
 
 Cloud cutover helpers:

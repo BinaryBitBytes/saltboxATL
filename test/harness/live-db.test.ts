@@ -39,13 +39,13 @@ async function truncateInventory(): Promise<void> {
       "ALTER TABLE inventory_transactions DISABLE TRIGGER inventory_transactions_append_only",
     );
     await pool.query(`TRUNCATE ${INVENTORY_TABLES.join(", ")} CASCADE`);
+  } finally {
     await pool.query(
       "ALTER TABLE inventory_transactions ENABLE TRIGGER inventory_transactions_append_only",
-    );
+    ).catch(() => undefined);
     await pool.query(
       "ALTER TABLE inventory_transactions ENABLE TRIGGER inventory_transactions_append_only_truncate",
-    );
-  } finally {
+    ).catch(() => undefined);
     await pool.end();
   }
 }
@@ -64,12 +64,6 @@ async function resetToFreshlyMigrated(): Promise<void> {
       "ALTER TABLE inventory_transactions DISABLE TRIGGER inventory_transactions_append_only",
     );
     await pool.query(`TRUNCATE ${tables.join(", ")} CASCADE`);
-    await pool.query(
-      "ALTER TABLE inventory_transactions ENABLE TRIGGER inventory_transactions_append_only",
-    );
-    await pool.query(
-      "ALTER TABLE inventory_transactions ENABLE TRIGGER inventory_transactions_append_only_truncate",
-    );
     await pool.query(`
       INSERT INTO license_plate_ledger (id, next_ordinal, active_users, reservations)
       VALUES (1, 0, '[]'::jsonb, '[]'::jsonb)
@@ -77,6 +71,12 @@ async function resetToFreshlyMigrated(): Promise<void> {
       SET next_ordinal = 0, active_users = '[]'::jsonb, reservations = '[]'::jsonb
     `);
   } finally {
+    await pool.query(
+      "ALTER TABLE inventory_transactions ENABLE TRIGGER inventory_transactions_append_only",
+    ).catch(() => undefined);
+    await pool.query(
+      "ALTER TABLE inventory_transactions ENABLE TRIGGER inventory_transactions_append_only_truncate",
+    ).catch(() => undefined);
     await pool.end();
   }
 }

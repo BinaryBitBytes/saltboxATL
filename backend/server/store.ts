@@ -1,6 +1,7 @@
 import { connection } from "next/server";
 import { assertStorageConfigured, usesPostgres } from "@/backend/server/db";
 import { readFromPostgres, updatePostgres } from "@/backend/server/pg-store";
+import { STOCK_LOG_READ_LIMIT } from "@/lib/inventory/stock-log";
 import { resolveViewerSite, type ViewerSite } from "@/backend/server/site-context";
 import {
   enqueueJsonWrite,
@@ -9,7 +10,6 @@ import {
   readAllSiteDocuments,
   readAssembledSystem,
   readCatalogFile,
-  writeSiteDatabaseFile,
 } from "@/backend/server/site-files";
 import {
   filterUsersForViewer,
@@ -57,10 +57,7 @@ async function readJsonDivision(division: Division): Promise<InventorySystem> {
     const anchor = working.sites?.[0]?.id;
     if (!anchor) return working;
     const committed = commitWorkingCopy(catalog, working, division, anchor);
-    for (const document of committed.sites) {
-      await writeSiteDatabaseFile(document);
-    }
-    await persistCatalog(committed.catalog);
+    await persistCatalog(committed.catalog, undefined, committed.sites);
     return working;
   });
 }
@@ -71,20 +68,48 @@ async function readJsonScoped(viewer: ViewerSite): Promise<InventorySystem> {
   const view =
     viewer.siteId && site ? scopeToSite(divisionView, viewer.siteId) : divisionView;
   view.users = filterUsersForViewer(view.users, viewer.role);
-  return view;
+  return scopedLogView(view, {
+    division: viewer.division,
+    siteId: viewer.siteId,
+    includeUnscoped: !viewer.siteId,
+  });
+}
+
+function scopedLogView(
+  system: InventorySystem,
+  scope: { division: Division; siteId?: string | null; includeUnscoped: boolean },
+): InventorySystem {
+  const rows = system.transactions.filter((txn) => {
+    if ((txn.division ?? "hyperscale") !== scope.division) return false;
+    if (!scope.siteId) return true;
+    if (txn.siteId === scope.siteId) return true;
+    return scope.includeUnscoped && txn.siteId == null;
+  });
+  system.transactions = [...rows]
+    .sort((left, right) => right.occurredAt.localeCompare(left.occurredAt))
+    .slice(0, STOCK_LOG_READ_LIMIT);
+  return system;
 }
 
 async function readScopedSystem(): Promise<InventorySystem> {
   assertStorageConfigured();
   const viewer = await resolveViewerSite();
   if (usesPostgres()) {
-    const full = await readFromPostgres();
+    const full = await readFromPostgres({
+      division: viewer.division,
+      siteId: viewer.siteId,
+      includeUnscoped: !viewer.siteId,
+    });
     reconcilePersistedAllocations(full, nowIso());
     const scoped = viewer.siteId
       ? scopeToSite(scopeSystem(full, viewer.division), viewer.siteId)
       : scopeSystem(full, viewer.division);
     scoped.users = filterUsersForViewer(scoped.users, viewer.role);
-    return scoped;
+    return scopedLogView(scoped, {
+      division: viewer.division,
+      siteId: viewer.siteId,
+      includeUnscoped: !viewer.siteId,
+    });
   }
   return readJsonScoped(viewer);
 }
@@ -96,15 +121,18 @@ export async function readMultiSiteSystem(): Promise<InventorySystem> {
     throw new Error("You do not have permission to do that.");
   }
   if (usesPostgres()) {
-    const full = await readFromPostgres();
+    const full = await readFromPostgres({
+      division: viewer.division,
+      includeUnscoped: true,
+    });
     reconcilePersistedAllocations(full, nowIso());
     const scoped = scopeSystem(full, viewer.division);
     scoped.users = filterUsersForViewer(scoped.users, viewer.role);
-    return scoped;
+    return scopedLogView(scoped, { division: viewer.division, includeUnscoped: true });
   }
   const working = await readJsonDivision(viewer.division);
   working.users = filterUsersForViewer(working.users, viewer.role);
-  return working;
+  return scopedLogView(working, { division: viewer.division, includeUnscoped: true });
 }
 
 export async function getSystem(): Promise<DomSafeInventorySystem> {
@@ -121,15 +149,18 @@ export async function readDivisionInventory(): Promise<InventorySystem> {
   assertStorageConfigured();
   const viewer = await resolveViewerSite();
   if (usesPostgres()) {
-    const full = await readFromPostgres();
+    const full = await readFromPostgres({
+      division: viewer.division,
+      includeUnscoped: true,
+    });
     reconcilePersistedAllocations(full, nowIso());
     const scoped = scopeSystem(full, viewer.division);
     scoped.users = filterUsersForViewer(scoped.users, viewer.role);
-    return scoped;
+    return scopedLogView(scoped, { division: viewer.division, includeUnscoped: true });
   }
   const working = await readJsonDivision(viewer.division);
   working.users = filterUsersForViewer(working.users, viewer.role);
-  return working;
+  return scopedLogView(working, { division: viewer.division, includeUnscoped: true });
 }
 
 async function applyScoped<T>(
@@ -157,11 +188,14 @@ export async function updateSystem<T>(
 ): Promise<T> {
   assertStorageConfigured();
   const viewer = await resolveViewerSite();
+  const { runWithSessionActor } = await import("@/backend/server/dal");
   if (usesPostgres()) {
-    return updatePostgres((full) => applyScoped(full, viewer, mutator));
+    return runWithSessionActor(() =>
+      updatePostgres((full) => applyScoped(full, viewer, mutator)),
+    );
   }
 
-  return enqueueJsonWrite(async () => {
+  return runWithSessionActor(() => enqueueJsonWrite(async () => {
     await ensureSiteDatabases();
     const catalog = await readCatalogFile();
     const expectedVersion = catalog.storeVersion ?? 0;
@@ -190,24 +224,27 @@ export async function updateSystem<T>(
     committed.catalog.storeVersion = expectedVersion;
     await persistCatalog(committed.catalog, expectedVersion, committed.sites);
     return result;
-  });
+  }));
 }
 
 export async function updateAcrossSites<T>(
   division: Division,
   mutator: (system: InventorySystem) => T | Promise<T>,
 ): Promise<T> {
+  const { runWithSessionActor } = await import("@/backend/server/dal");
   if (usesPostgres()) {
-    return updatePostgres(async (full) => {
-      reconcilePersistedAllocations(full, nowIso());
-      const scoped = scopeSystem(full, division);
-      const result = await mutator(scoped);
-      mergeDivision(full, scoped, division);
-      return result;
-    });
+    return runWithSessionActor(() =>
+      updatePostgres(async (full) => {
+        reconcilePersistedAllocations(full, nowIso());
+        const scoped = scopeSystem(full, division);
+        const result = await mutator(scoped);
+        mergeDivision(full, scoped, division);
+        return result;
+      }),
+    );
   }
 
-  return enqueueJsonWrite(async () => {
+  return runWithSessionActor(() => enqueueJsonWrite(async () => {
     await ensureSiteDatabases();
     const catalog = await readCatalogFile();
     const expectedVersion = catalog.storeVersion ?? 0;
@@ -224,5 +261,5 @@ export async function updateAcrossSites<T>(
     committed.catalog.storeVersion = expectedVersion;
     await persistCatalog(committed.catalog, expectedVersion, committed.sites);
     return result;
-  });
+  }));
 }

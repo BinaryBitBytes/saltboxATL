@@ -61,6 +61,7 @@ export function stockLogHighlight(type: string): string | undefined {
 
 type HistorySystem = {
   transactions?: InventoryTransaction[];
+  locations?: Array<{ id: string; siteId?: string | null }>;
 };
 
 export function pushStockHistory(
@@ -83,9 +84,16 @@ export function pushStockHistory(
     division?: string;
     quantityBefore?: number;
     quantityAfter?: number;
+    siteId?: string | null;
+    actorUserId?: string | null;
+    actorKind?: "user" | "system";
   },
 ): InventoryTransaction {
   const sku = normalizeSku(input.sku);
+  const location = input.locationId
+    ? system.locations?.find((entry) => entry.id === input.locationId)
+    : undefined;
+  const actorKind = input.actorKind ?? (input.actorUserId ? "user" : "system");
   const entry: InventoryTransaction = {
     id: createId(),
     division: input.division === "security" ? "security" : input.division ? "hyperscale" : undefined,
@@ -105,6 +113,9 @@ export function pushStockHistory(
     referenceId: input.referenceId,
     createdBy: input.createdBy,
     notes: input.notes,
+    siteId: input.siteId ?? location?.siteId ?? null,
+    actorUserId: actorKind === "user" ? input.actorUserId ?? null : null,
+    actorKind,
   };
   if (!system.transactions) system.transactions = [];
   system.transactions.unshift(entry);

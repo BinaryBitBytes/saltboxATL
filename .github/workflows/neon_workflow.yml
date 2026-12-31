@@ -75,6 +75,11 @@ jobs:
           DATABASE_URL_UNPOOLED: ${{ steps.create-branch.outputs.db_url }}
           SALTBOX_DB_MIGRATE_STATEMENT_TIMEOUT_MS: "300000"
           SALTBOX_DB_MIGRATE_LOCK_TIMEOUT_MS: "60000"
+      - name: Assert schema_migrations ids
+        run: npx tsx -e "import { createPool, unpooledDatabaseUrl, MIGRATIONS } from './backend/server/db.ts'; const pool = createPool(unpooledDatabaseUrl()!); const rows = await pool.query('SELECT id FROM schema_migrations ORDER BY id'); const actual = rows.rows.map((row) => row.id); const expected = MIGRATIONS.map((migration) => migration.id).slice().sort(); if (JSON.stringify(actual) !== JSON.stringify(expected)) { console.error({ actual, expected }); process.exit(1); } await pool.end();"
+        env:
+          DATABASE_URL: ${{ steps.create-branch.outputs.db_url }}
+          DATABASE_URL_UNPOOLED: ${{ steps.create-branch.outputs.db_url }}
       - name: Rerun migrations to confirm idempotence
         run: npm run db:migrate
         env:
@@ -83,8 +88,11 @@ jobs:
       - name: Run two migrators concurrently
         run: |
           npm run db:migrate &
+          first=$!
           npm run db:migrate &
-          wait
+          second=$!
+          wait "$first"
+          wait "$second"
         env:
           DATABASE_URL: ${{ steps.create-branch.outputs.db_url }}
           DATABASE_URL_UNPOOLED: ${{ steps.create-branch.outputs.db_url }}

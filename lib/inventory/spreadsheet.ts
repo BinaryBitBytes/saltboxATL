@@ -297,7 +297,10 @@ export function planInventoryImport(input: {
       ? quantityAfter === 0
         ? "unchanged"
         : "create"
-      : quantityDelta === 0 && !attributesDiffer
+      : quantityDelta === 0 &&
+          !attributesDiffer &&
+          (!parsed.licensePlateNumber ||
+            parsed.licensePlateNumber === existing?.licensePlateNumber)
         ? "unchanged"
         : "update";
 

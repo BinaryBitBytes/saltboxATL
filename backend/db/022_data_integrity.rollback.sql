@@ -1,6 +1,18 @@
--- Forward-fix / rollback notes for 022_data_integrity.
--- Restore from the Neon branch or backup taken before migrating whenever possible.
--- These statements reverse additive objects. They do not rebuild archived duplicates.
+-- Forward-fix / rollback notes for 022_data_integrity, 023_legacy_transaction_types,
+-- and 024_actor_and_legacy_types.
+--
+-- Preferred rollback after a failed upgrade:
+-- 1. Stop the app.
+-- 2. Drop and recreate the database, or restore onto an empty database.
+-- 3. pg_restore the pre-migration dump.
+-- `pg_restore --clean --if-exists` is not sufficient. The new foreign keys block
+-- drops of users and sites, and the new tables stay behind.
+--
+-- This script reverses additive objects. It does not rebuild merged duplicate
+-- stock lines. Those rows remain in inventory_items_duplicate_archive and
+-- inventory_duplicate_merge_log, including the keeper quantity from before the merge.
+-- Restore merged rows from that archive only as a manual forward fix, after
+-- dropping inventory_items_stock_key.
 
 DROP TRIGGER IF EXISTS inventory_transactions_append_only_truncate ON inventory_transactions;
 DROP TRIGGER IF EXISTS inventory_transactions_append_only ON inventory_transactions;
@@ -11,9 +23,13 @@ ALTER TABLE inventory_transactions DROP CONSTRAINT IF EXISTS inventory_transacti
 ALTER TABLE inventory_transactions DROP CONSTRAINT IF EXISTS inventory_transactions_actor_pair_check;
 ALTER TABLE inventory_transactions DROP CONSTRAINT IF EXISTS inventory_transactions_actor_kind_check;
 ALTER TABLE inventory_transactions DROP CONSTRAINT IF EXISTS inventory_transactions_type_check;
+ALTER TABLE inventory_transactions DROP CONSTRAINT IF EXISTS inventory_transactions_quantity_balance_check;
 ALTER TABLE receiving_orders DROP CONSTRAINT IF EXISTS receiving_orders_status_check;
 ALTER TABLE shipping_orders DROP CONSTRAINT IF EXISTS shipping_orders_status_check;
 ALTER TABLE inventory_allocations DROP CONSTRAINT IF EXISTS inventory_allocations_location_id_fkey;
+
+ALTER TABLE inventory_transactions ALTER COLUMN actor_kind DROP NOT NULL;
+ALTER TABLE inventory_transactions ALTER COLUMN actor_kind DROP DEFAULT;
 
 DROP INDEX IF EXISTS inventory_items_stock_key;
 DROP INDEX IF EXISTS purchase_orders_division_po_key;
@@ -22,6 +38,16 @@ DROP INDEX IF EXISTS inventory_transactions_item_idx;
 DROP INDEX IF EXISTS inventory_transactions_type_idx;
 DROP INDEX IF EXISTS inventory_transactions_division_site_idx;
 
+DROP TABLE IF EXISTS inventory_transaction_balance_quarantine;
+DROP TABLE IF EXISTS inventory_carton_mismatch_flags;
+DROP TABLE IF EXISTS inventory_json_quarantine;
+DROP TABLE IF EXISTS inventory_duplicate_merge_log;
+DROP TABLE IF EXISTS inventory_items_duplicate_archive;
+
 -- Columns version, site_id, actor_user_id, and actor_kind stay in place so a
 -- forward fix can re-apply 022 without rewriting history.
--- DELETE FROM schema_migrations WHERE id = '022_data_integrity';
+-- DELETE FROM schema_migrations WHERE id IN (
+--   '022_data_integrity',
+--   '023_legacy_transaction_types',
+--   '024_actor_and_legacy_types'
+-- );

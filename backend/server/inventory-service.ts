@@ -307,8 +307,8 @@ function appendTransactions(
       notes: extra.notes,
       cubeForced: change.cubeForced === true,
       siteId: location?.siteId ?? extra.siteId ?? null,
-      actorUserId: extra.actorUserId ?? actorUserId(actor),
-      actorKind: extra.actorKind ?? actor.kind,
+      actorUserId: actorUserId(actor),
+      actorKind: actor.kind,
       division: extra.division ?? location?.division,
     });
   }
@@ -341,7 +341,14 @@ function writeStock(
     const cube = system.itemCubes.find(
       (entry) => entry.sku.toLowerCase() === item.sku.toLowerCase(),
     );
+    const importedPlate = next.licensePlateNumber;
     syncCartonsToQuantity(next, cube?.unitsPerCase, takePlate);
+    if (importedPlate && next.quantity > 0) {
+      next.licensePlateNumber = importedPlate;
+      if ((next.cartons?.length ?? 0) === 1) {
+        next.cartons = [{ ...next.cartons![0]!, licensePlateNumber: importedPlate }];
+      }
+    }
     const cartonTotal = (next.cartons ?? []).reduce((sum, carton) => sum + carton.quantity, 0);
     if ((next.cartons?.length ?? 0) > 0 && cartonTotal !== next.quantity) {
       throw new CorruptStoreError(
@@ -2213,7 +2220,10 @@ export async function importInventorySpreadsheet(input: {
       }
       if (result.change) stockChanges.push(result.change);
     }
-    if (stockChanges.length === 0) {
+    const plateChanged = latestPlan.changes.some(
+      (change) => change.action !== "unchanged" && Boolean(change.licensePlateNumber),
+    );
+    if (stockChanges.length === 0 && !plateChanged) {
       throw new ServiceError("Spreadsheet matches on-hand inventory. Nothing to import.");
     }
 
@@ -2227,6 +2237,16 @@ export async function importInventorySpreadsheet(input: {
       referenceType: "spreadsheet-import",
       referenceId: importId,
     });
+    for (const change of latestPlan.changes) {
+      if (!change.licensePlateNumber) continue;
+      current.inventoryItems = current.inventoryItems.map((item) =>
+        item.sku.toLowerCase() === change.sku.toLowerCase() &&
+        (item.batch ?? "").toLowerCase() === (change.batch ?? "").toLowerCase() &&
+        item.locationId === change.locationId
+          ? { ...item, licensePlateNumber: change.licensePlateNumber }
+          : item,
+      );
+    }
     return { ...latestPlan, dryRun: false, applied: true, importId };
   });
 }

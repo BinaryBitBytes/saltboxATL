@@ -8,19 +8,7 @@ import {
   FACILITY_TRANSFER_SQL_COLUMNS,
   SITE_TRANSFER_SQL_COLUMNS,
 } from "@/lib/db/persisted-columns";
-import {
-  applySiteDocuments,
-  parseSiteDatabase,
-} from "@/lib/sites/database";
 import { saveSystemDiff } from "@/backend/server/pg-save";
-import {
-  parseStoredPalletsResult,
-  parseBackorderLinesResult,
-  storedCartonsResult,
-  parseBuyerLinesResult,
-  parseDeliveryResult,
-  parseDocumentLinesResult,
-} from "@/backend/server/pg-mapper";
 import { STOCK_LOG_READ_LIMIT } from "@/lib/inventory/stock-log";
 import {
   assembleSystem,
@@ -50,45 +38,26 @@ import {
   mapZone,
 } from "@/backend/server/pg-mapper";
 
-async function flagInvalidJson(
-  client: PoolClient,
-  ownerTable: string,
-  ownerId: string,
-  fieldName: string,
-  payload: unknown,
-  error: string,
-): Promise<void> {
-  await client.query(
-    `INSERT INTO inventory_json_quarantine (owner_table, owner_id, field_name, payload, error)
-     VALUES ($1, $2, $3, $4::jsonb, $5)
-     ON CONFLICT (owner_table, owner_id, field_name) DO UPDATE SET
-       payload = EXCLUDED.payload,
-       error = EXCLUDED.error,
-       flagged_at = now()`,
-    [ownerTable, ownerId, fieldName, JSON.stringify(payload ?? null), error],
-  );
-}
+export type StockLogScope = {
+  division?: string;
+  siteId?: string | null;
+  includeUnscoped?: boolean;
+};
 
 export async function loadSystem(
   client: PoolClient,
-  options: { overlaySiteDatabases?: boolean; transactionLimit?: number | null } = {},
+  options: {
+    overlaySiteDatabases?: boolean;
+    transactionLimit?: number | null;
+    logScope?: StockLogScope;
+  } = {},
 ): Promise<InventorySystem> {
   const rooms = await client.query("SELECT * FROM rooms ORDER BY name");
   const locations = await client.query("SELECT * FROM locations ORDER BY code");
   const users = await client.query("SELECT * FROM users ORDER BY email");
   const items = await client.query("SELECT * FROM inventory_items ORDER BY sku, batch, id");
   const transactionLimit = options.transactionLimit;
-  const transactions =
-    transactionLimit && transactionLimit > 0
-      ? await client.query(
-          `SELECT * FROM inventory_transactions
-           ORDER BY occurred_at DESC, id DESC
-           LIMIT $1`,
-          [transactionLimit],
-        )
-      : await client.query(
-          "SELECT * FROM inventory_transactions ORDER BY occurred_at, id",
-        );
+  const transactions = await loadStockLog(client, transactionLimit, options.logScope);
   const photos = await client.query("SELECT * FROM photos ORDER BY created_at, id");
   const purchaseOrders = await client.query(
     "SELECT * FROM purchase_orders ORDER BY generated_at, id",
@@ -118,113 +87,8 @@ export async function loadSystem(
     "SELECT next_ordinal, active_users, reservations FROM license_plate_ledger WHERE id = 1",
   );
 
-  for (const row of receivingOrders.rows) {
-    if (!["draft", "in-progress", "received", "completed", "cancelled"].includes(row.status)) {
-      await flagInvalidJson(
-        client,
-        "receiving_orders",
-        row.id,
-        "status",
-        row.status,
-        "Invalid receiving status",
-      );
-    }
-    const pallets = parseStoredPalletsResult(row.pallets);
-    if (pallets.invalid) {
-      await flagInvalidJson(
-        client,
-        "receiving_orders",
-        row.id,
-        "pallets",
-        row.pallets,
-        pallets.error ?? "Invalid pallets",
-      );
-    }
-    const backorder = parseBackorderLinesResult(row.backorder_lines);
-    if (backorder.invalid) {
-      await flagInvalidJson(
-        client,
-        "receiving_orders",
-        row.id,
-        "backorder_lines",
-        row.backorder_lines,
-        backorder.error ?? "Invalid backorder lines",
-      );
-    }
-  }
-  for (const row of items.rows) {
-    const cartons = storedCartonsResult(row.cartons);
-    if (cartons.invalid) {
-      await flagInvalidJson(
-        client,
-        "inventory_items",
-        row.id,
-        "cartons",
-        row.cartons,
-        cartons.error ?? "Invalid cartons",
-      );
-    }
-  }
-  for (const row of purchaseOrders.rows) {
-    const lines = parseBuyerLinesResult(row.lines);
-    if (lines.invalid) {
-      await flagInvalidJson(
-        client,
-        "purchase_orders",
-        row.id,
-        "lines",
-        row.lines,
-        lines.error ?? "Invalid purchase-order lines",
-      );
-    }
-  }
-  for (const row of purchaseDocuments.rows) {
-    const lines = parseDocumentLinesResult(row.lines);
-    if (lines.invalid) {
-      await flagInvalidJson(
-        client,
-        "purchase_documents",
-        row.id,
-        "lines",
-        row.lines,
-        lines.error ?? "Invalid purchase-document lines",
-      );
-    }
-  }
-  for (const row of shippingOrders.rows) {
-    if (!["draft", "picking", "packed", "shipped", "cancelled"].includes(row.status)) {
-      await flagInvalidJson(
-        client,
-        "shipping_orders",
-        row.id,
-        "status",
-        row.status,
-        "Invalid shipping status",
-      );
-    }
-    const delivery = parseDeliveryResult(row.delivery);
-    if (delivery.invalid) {
-      await flagInvalidJson(
-        client,
-        "shipping_orders",
-        row.id,
-        "delivery",
-        row.delivery,
-        delivery.error ?? "Invalid delivery",
-      );
-    }
-    const pallets = parseStoredPalletsResult(row.pallets);
-    if (pallets.invalid) {
-      await flagInvalidJson(
-        client,
-        "shipping_orders",
-        row.id,
-        "pallets",
-        row.pallets,
-        pallets.error ?? "Invalid pallets",
-      );
-    }
-  }
+  // Reads stay read-only. Mappers recover invalid nested JSON in memory.
+  // The next save quarantines the original payload.
 
   const system = InventorySystemSchema.parse(
     assembleSystem({
@@ -266,20 +130,8 @@ export async function loadSystem(
   if (options.overlaySiteDatabases === false) {
     return system;
   }
-  const payloads = await client.query("SELECT payload FROM site_databases");
-  if ((payloads.rowCount ?? 0) > 0) {
-    const documents = payloads.rows.map((row) => parseSiteDatabase(row.payload));
-    const overlaid = applySiteDocuments(system, documents);
-    overlaid.siteTransfers = system.siteTransfers;
-    overlaid.facilityTransfers = system.facilityTransfers;
-    overlaid.allocations = system.allocations;
-    if (transactionLimit && transactionLimit > 0) {
-      overlaid.transactions = [...overlaid.transactions]
-        .sort((left, right) => right.occurredAt.localeCompare(left.occurredAt))
-        .slice(0, transactionLimit);
-    }
-    return overlaid;
-  }
+  // Normalized tables are the source of truth. Site payloads are a projection
+  // rebuilt on save, so a stale payload cannot hide a direct table update.
   return system;
 }
 
@@ -298,7 +150,7 @@ export async function updatePostgres<T>(
   mutator: (system: InventorySystem) => T | Promise<T>,
 ): Promise<T> {
   return withInventoryLock(async (client) => {
-    const system = await loadSeededSystem(client);
+    const system = await loadSeededSystem(client, { transactionLimit: STOCK_LOG_READ_LIMIT });
     const result = await mutator(system);
     await saveSystem(client, InventorySystemSchema.parse(system));
     return result;
@@ -314,7 +166,10 @@ function autoImportDisabled(): boolean {
 
 async function loadSeededSystem(
   client: PoolClient,
-  options: { transactionLimit?: number | null } = {},
+  options: {
+    transactionLimit?: number | null;
+    logScope?: StockLogScope;
+  } = {},
 ): Promise<InventorySystem> {
   let system = await loadSystem(client, options);
   const empty =
@@ -366,8 +221,55 @@ export async function readAccountRecords(): Promise<InventorySystem> {
   });
 }
 
-export async function readFromPostgres(): Promise<InventorySystem> {
+export async function readFromPostgres(
+  scope: StockLogScope & { transactionLimit?: number | null } = {},
+): Promise<InventorySystem> {
+  const transactionLimit =
+    scope.transactionLimit === undefined ? STOCK_LOG_READ_LIMIT : scope.transactionLimit;
   return withInventoryLock((client) =>
-    loadSeededSystem(client, { transactionLimit: STOCK_LOG_READ_LIMIT }),
+    loadSeededSystem(client, {
+      transactionLimit,
+      logScope: {
+        division: scope.division,
+        siteId: scope.siteId,
+        includeUnscoped: scope.includeUnscoped,
+      },
+    }),
+  );
+}
+
+async function loadStockLog(
+  client: PoolClient,
+  transactionLimit: number | null | undefined,
+  scope: StockLogScope | undefined,
+) {
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (scope?.division) {
+    params.push(scope.division);
+    clauses.push(`division = $${params.length}`);
+  }
+  if (scope?.siteId) {
+    params.push(scope.siteId);
+    clauses.push(
+      scope.includeUnscoped
+        ? `(site_id = $${params.length} OR site_id IS NULL)`
+        : `site_id = $${params.length}`,
+    );
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  if (transactionLimit && transactionLimit > 0) {
+    params.push(transactionLimit);
+    return client.query(
+      `SELECT * FROM inventory_transactions
+       ${where}
+       ORDER BY occurred_at DESC, id DESC
+       LIMIT $${params.length}`,
+      params,
+    );
+  }
+  return client.query(
+    `SELECT * FROM inventory_transactions ${where} ORDER BY occurred_at, id`,
+    params,
   );
 }

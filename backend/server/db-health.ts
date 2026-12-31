@@ -99,14 +99,16 @@ export async function checkDatabaseHealth(): Promise<HealthResult> {
     }
   } catch (error) {
     console.error("PostgreSQL health check failed.", error);
+    const message = error instanceof Error ? error.message : "";
+    const pending = message.startsWith("Pending migrations require npm run db:migrate:");
     return {
       statusCode: 503,
       body: {
         status: "degraded",
         storage: "postgres",
-        database: "disconnected",
+        database: pending ? "connected" : "disconnected",
         ok: false,
-        error: SAFE_HEALTH_ERROR,
+        error: pending ? message : SAFE_HEALTH_ERROR,
       },
     };
   }

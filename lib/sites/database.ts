@@ -169,6 +169,35 @@ function dedupeById<T extends { id: string }>(records: readonly T[]): T[] {
   return [...map.values()];
 }
 
+function transactionSiteId(
+  system: InventorySystem,
+  txn: InventoryTransaction,
+  locationSites: Map<string, string>,
+): string | null {
+  if (txn.siteId) return txn.siteId;
+  if (txn.locationId && locationSites.get(txn.locationId)) {
+    return locationSites.get(txn.locationId) ?? null;
+  }
+  if (txn.destinationLocationId && locationSites.get(txn.destinationLocationId)) {
+    return locationSites.get(txn.destinationLocationId) ?? null;
+  }
+  return null;
+}
+
+/** Log rows that do not belong to a known site stay on the catalog, not in a site file. */
+export function unscopedTransactions(system: InventorySystem): InventoryTransaction[] {
+  const locationSites = new Map<string, string>();
+  for (const location of system.locations ?? []) {
+    const siteId = locationSiteId(system, location);
+    if (siteId) locationSites.set(location.id, siteId);
+  }
+  const siteIds = new Set((system.sites ?? []).map((site) => site.id));
+  return (system.transactions ?? []).filter((txn) => {
+    const siteId = transactionSiteId(system, txn, locationSites);
+    return !siteId || !siteIds.has(siteId);
+  });
+}
+
 export function partitionSiteDatabases(system: InventorySystem): SiteDatabaseDocument[] {
   const sites = system.sites ?? [];
   if (sites.length === 0) return [];
@@ -277,26 +306,10 @@ export function partitionSiteDatabases(system: InventorySystem): SiteDatabaseDoc
     docs.get(siteId)?.inventoryItems.push(item);
   }
 
-  const unscopedTransactions: InventoryTransaction[] = [];
   for (const txn of system.transactions ?? []) {
-    const siteId =
-      txn.siteId ??
-      (txn.locationId ? locationSites.get(txn.locationId) : undefined) ??
-      (txn.destinationLocationId
-        ? locationSites.get(txn.destinationLocationId)
-        : undefined) ??
-      primarySiteId(system, divisionOf(txn));
-    if (!siteId) {
-      unscopedTransactions.push(txn);
-      continue;
-    }
+    const siteId = transactionSiteId(system, txn, locationSites);
+    if (!siteId || !docs.get(siteId)) continue;
     docs.get(siteId)?.transactions.push({ ...txn, siteId });
-  }
-  if (unscopedTransactions.length > 0) {
-    const fallback = [...docs.values()][0];
-    if (fallback) {
-      fallback.transactions.push(...unscopedTransactions);
-    }
   }
 
   return [...docs.values()].sort((left, right) =>
@@ -316,7 +329,7 @@ export function withoutSiteInventory(system: InventorySystem): InventorySystem {
   next.licensePlates = [];
   next.containers = [];
   next.inventoryItems = [];
-  next.transactions = [];
+  next.transactions = unscopedTransactions(system);
   return next;
 }
 
@@ -524,6 +537,7 @@ export function scopeToSite(system: InventorySystem, siteId: string): InventoryS
   const cleared = withoutSiteInventory(system);
   const merged = document ? mergeSiteDocument(cleared, document) : cleared;
   merged.sites = (system.sites ?? []).filter((site) => site.id === siteId);
+  merged.transactions = (merged.transactions ?? []).filter((txn) => txn.siteId === siteId);
   return merged;
 }
 

@@ -48,7 +48,7 @@ export function InboundCapture() {
               <T>Review these fields, then save the buyer PO.</T>
             </p>
           ) : null}
-          <BuyerPoForm draft={draft} />
+          <BuyerPoForm key={draft?.version ?? "new"} draft={draft} />
         </CardContent>
       </Card>
     </>

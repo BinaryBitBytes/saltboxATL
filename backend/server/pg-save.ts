@@ -6,6 +6,15 @@ import { licensePlateRegistryRows } from "@/lib/license-plate/query";
 import { ConflictError } from "@/backend/server/persist-errors";
 import { mapTransaction } from "@/backend/server/pg-mapper";
 import { normalizeBatch, normalizeSku, normalizeUpc } from "@/lib/inventory/normalize";
+import { actorUserId, currentActor } from "@/lib/inventory/actor";
+import {
+  parseBackorderLinesResult,
+  parseBuyerLinesResult,
+  parseDeliveryResult,
+  parseDocumentLinesResult,
+  parseStoredPalletsResult,
+  storedCartonsResult,
+} from "@/backend/server/pg-mapper";
 
 async function deleteMissing(
   client: PoolClient,
@@ -31,6 +40,113 @@ async function quarantinedPayload(
     [ownerTable, ownerId, fieldName],
   );
   return result.rows[0]?.payload;
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
+}
+
+const RECEIVING_STATUSES = new Set(["draft", "in-progress", "received", "completed", "cancelled"]);
+const SHIPPING_STATUSES = new Set(["draft", "picking", "packed", "shipped", "cancelled"]);
+
+/** Status CHECKs reject legacy labels, so saves write a valid status and leave the original in quarantine. */
+async function statusForSave(
+  client: PoolClient,
+  ownerTable: string,
+  ownerId: string,
+  current: string,
+  allowed: Set<string>,
+): Promise<string> {
+  if (allowed.has(current)) return current;
+  const original = await quarantinedPayload(client, ownerTable, ownerId, "status");
+  if (original === undefined) {
+    await client.query(
+      `INSERT INTO inventory_json_quarantine (owner_table, owner_id, field_name, payload, error)
+       VALUES ($1, $2, 'status', $3::jsonb, $4)
+       ON CONFLICT (owner_table, owner_id, field_name) DO NOTHING`,
+      [ownerTable, ownerId, JSON.stringify(current), "Invalid order status"],
+    );
+  }
+  return "draft";
+}
+
+const LIVE_JSON_COLUMNS: Record<string, string> = {
+  "inventory_items.cartons": "cartons",
+  "purchase_orders.lines": "lines",
+  "receiving_orders.pallets": "pallets",
+  "receiving_orders.backorder_lines": "backorder_lines",
+  "purchase_documents.lines": "lines",
+  "shipping_orders.pallets": "pallets",
+  "shipping_orders.delivery": "delivery",
+};
+
+async function livePayload(
+  client: PoolClient,
+  ownerTable: string,
+  ownerId: string,
+  fieldName: string,
+): Promise<unknown | undefined> {
+  const column = LIVE_JSON_COLUMNS[`${ownerTable}.${fieldName}`];
+  if (!column) return undefined;
+  const result = await client.query<{ payload: unknown }>(
+    `SELECT ${column} AS payload FROM ${ownerTable} WHERE id = $1`,
+    [ownerId],
+  );
+  return result.rows[0]?.payload;
+}
+
+/** Keep an invalid stored payload until the saved value is a real repair. */
+async function payloadForSave(
+  client: PoolClient,
+  ownerTable: string,
+  ownerId: string,
+  fieldName: string,
+  current: unknown,
+  recovered: (original: unknown) => unknown,
+): Promise<unknown> {
+  const live = await livePayload(client, ownerTable, ownerId, fieldName);
+  const quarantined = await quarantinedPayload(client, ownerTable, ownerId, fieldName);
+  const original = live !== undefined ? live : quarantined;
+  if (original === undefined) return current;
+  if (sameJson(recovered(original), original)) {
+    await client.query(
+      `DELETE FROM inventory_json_quarantine
+       WHERE owner_table = $1 AND owner_id = $2 AND field_name = $3`,
+      [ownerTable, ownerId, fieldName],
+    );
+    return current;
+  }
+  if (sameJson(current, recovered(original))) {
+    await client.query(
+      `INSERT INTO inventory_json_quarantine (owner_table, owner_id, field_name, payload, error)
+       VALUES ($1, $2, $3, $4::jsonb, $5)
+       ON CONFLICT (owner_table, owner_id, field_name) DO UPDATE SET
+         payload = EXCLUDED.payload,
+         flagged_at = now()`,
+      [ownerTable, ownerId, fieldName, JSON.stringify(original ?? null), "Invalid stored JSON"],
+    );
+    return original;
+  }
+  await client.query(
+    `DELETE FROM inventory_json_quarantine
+     WHERE owner_table = $1 AND owner_id = $2 AND field_name = $3`,
+    [ownerTable, ownerId, fieldName],
+  );
+  return current;
+}
+
+function actorForInsert(txn: InventorySystem["transactions"][number]): {
+  actorKind: "user" | "system";
+  actorUserId: string | null;
+} {
+  const actor = currentActor();
+  if (actor.kind === "user") {
+    return { actorKind: "user", actorUserId: actorUserId(actor) };
+  }
+  if (txn.actorKind === "user" && txn.actorUserId) {
+    return { actorKind: "user", actorUserId: txn.actorUserId };
+  }
+  return { actorKind: "system", actorUserId: null };
 }
 
 export async function saveSystemDiff(
@@ -284,16 +400,24 @@ export async function saveSystemDiff(
           item.fiber?.lengthMeters ?? null, item.lastMovedAt ?? null, item.updatedAt ?? null,
           asDivision(item.division), item.licensePlateId ?? null, item.containerId ?? null,
           item.licensePlateNumber ?? null, item.poNumber ?? null, item.jobIdNumber ?? null,
-          JSON.stringify(
-            (await quarantinedPayload(client, "inventory_items", item.id, "cartons")) ??
-              item.cartons ??
-              [],
-          ), item.cubeForced === true, item.zoneId ?? null,
-        ],
-      );
-      continue;
+        JSON.stringify(
+          (await payloadForSave(
+            client,
+            "inventory_items",
+            item.id,
+            "cartons",
+            item.cartons ?? [],
+            (original) => storedCartonsResult(original).value ?? [],
+          )) ?? [],
+        ), item.cubeForced === true, item.zoneId ?? null,
+      ],
+    );
+    continue;
+  }
+    if (item.version == null) {
+      throw new ConflictError();
     }
-    const expected = item.version ?? currentVersion;
+    const expected = item.version;
     const updated = await client.query(
       `UPDATE inventory_items SET
          sku = $2, upc = $3, batch = $4, location_id = $5, quantity = $6, description = $7,
@@ -302,7 +426,20 @@ export async function saveSystemDiff(
          license_plate_id = $17, container_id = $18, license_plate_number = $19, po_number = $20,
          job_id_number = $21, cartons = $22::jsonb, cube_forced = $23, zone_id = $24,
          version = version + 1
-       WHERE id = $1 AND version = $25`,
+       WHERE id = $1 AND version = $25
+         AND (
+           sku IS DISTINCT FROM $2 OR upc IS DISTINCT FROM $3 OR batch IS DISTINCT FROM $4
+           OR location_id IS DISTINCT FROM $5 OR quantity IS DISTINCT FROM $6
+           OR description IS DISTINCT FROM $7 OR manufacturer IS DISTINCT FROM $8
+           OR color IS DISTINCT FROM $9 OR is_fiber IS DISTINCT FROM $10
+           OR connection_type IS DISTINCT FROM $11 OR strand_count IS DISTINCT FROM $12
+           OR length_meters IS DISTINCT FROM $13 OR last_moved_at IS DISTINCT FROM $14
+           OR updated_at IS DISTINCT FROM $15 OR division IS DISTINCT FROM $16
+           OR license_plate_id IS DISTINCT FROM $17 OR container_id IS DISTINCT FROM $18
+           OR license_plate_number IS DISTINCT FROM $19 OR po_number IS DISTINCT FROM $20
+           OR job_id_number IS DISTINCT FROM $21 OR cartons IS DISTINCT FROM $22::jsonb
+           OR cube_forced IS DISTINCT FROM $23 OR zone_id IS DISTINCT FROM $24
+         )`,
       [
         item.id, sku, upc, batch, item.locationId, item.quantity, item.description ?? null,
         item.manufacturer ?? "", item.color ?? null, item.fiber?.isFiber ?? false,
@@ -311,19 +448,33 @@ export async function saveSystemDiff(
         asDivision(item.division), item.licensePlateId ?? null, item.containerId ?? null,
         item.licensePlateNumber ?? null, item.poNumber ?? null, item.jobIdNumber ?? null,
         JSON.stringify(
-          (await quarantinedPayload(client, "inventory_items", item.id, "cartons")) ??
-            item.cartons ??
-            [],
+          (await payloadForSave(
+            client,
+            "inventory_items",
+            item.id,
+            "cartons",
+            item.cartons ?? [],
+            (original) => storedCartonsResult(original).value ?? [],
+          )) ?? [],
         ), item.cubeForced === true, item.zoneId ?? null,
         expected,
       ],
     );
     if ((updated.rowCount ?? 0) === 0) {
-      throw new ConflictError();
+      const current = await client.query<{ version: number }>(
+        "SELECT version FROM inventory_items WHERE id = $1",
+        [item.id],
+      );
+      if (Number(current.rows[0]?.version) !== expected) {
+        throw new ConflictError();
+      }
     }
   }
 
+  const knownSites = new Set(parsed.sites.map((site) => site.id));
   for (const txn of parsed.transactions) {
+    const actor = actorForInsert(txn);
+    const siteId = txn.siteId && knownSites.has(txn.siteId) ? txn.siteId : null;
     await client.query(
       `INSERT INTO inventory_transactions (
          id, type, occurred_at, sku, upc, batch, inventory_item_id, location_id,
@@ -340,11 +491,9 @@ export async function saveSystemDiff(
         txn.quantityDelta, txn.quantityBefore ?? null, txn.quantityAfter ?? null, txn.reason ?? null,
         txn.referenceType ?? null, txn.referenceId ?? null, txn.scannedCode ?? null,
         txn.createdBy ?? null, txn.notes ?? null, asDivision(txn.division), txn.cubeForced === true,
-        txn.siteId ?? null,
-        (txn.actorKind ?? (txn.actorUserId ? "user" : "system")) === "user"
-          ? txn.actorUserId ?? null
-          : null,
-        txn.actorKind ?? (txn.actorUserId ? "user" : "system"),
+        siteId,
+        actor.actorUserId,
+        actor.actorKind,
       ],
     );
   }
@@ -393,9 +542,14 @@ export async function saveSystemDiff(
         order.expectedArrivalAt ?? null, order.buyerName ?? null, order.expectationNotes ?? null,
         order.expectationStatus ?? null, order.expectedPalletCount ?? null,
         JSON.stringify(
-          (await quarantinedPayload(client, "purchase_orders", order.id, "lines")) ??
-            order.lines ??
-            [],
+          (await payloadForSave(
+            client,
+            "purchase_orders",
+            order.id,
+            "lines",
+            order.lines ?? [],
+            (original) => parseBuyerLinesResult(original).value ?? [],
+          )) ?? [],
         ), order.uploadedBy ?? null, order.source ?? null,
         asDivision(order.division),
       ],
@@ -404,13 +558,23 @@ export async function saveSystemDiff(
 
   for (const order of parsed.receivingOrders) {
     const pallets =
-      (await quarantinedPayload(client, "receiving_orders", order.id, "pallets")) ??
-      order.pallets ??
-      [];
+      (await payloadForSave(
+        client,
+        "receiving_orders",
+        order.id,
+        "pallets",
+        order.pallets ?? [],
+        (original) => parseStoredPalletsResult(original).value,
+      )) ?? [];
     const backorder =
-      (await quarantinedPayload(client, "receiving_orders", order.id, "backorder_lines")) ??
-      order.backorderLines ??
-      [];
+      (await payloadForSave(
+        client,
+        "receiving_orders",
+        order.id,
+        "backorder_lines",
+        order.backorderLines ?? [],
+        (original) => parseBackorderLinesResult(original).value ?? [],
+      )) ?? [];
     await client.query(
       `INSERT INTO receiving_orders (
          id, po_number, received_at, vendor, order_number, carrier_inbound,
@@ -436,7 +600,7 @@ export async function saveSystemDiff(
       [
         order.id, order.poNumber.trim(), order.receivedAt, order.vendor, order.orderNumber,
         order.carrierInbound, order.receiverName, order.loadPalletCount,
-        (await quarantinedPayload(client, "receiving_orders", order.id, "status")) ?? order.status,
+        await statusForSave(client, "receiving_orders", order.id, order.status, RECEIVING_STATUSES),
         order.isPartialed, order.partialedAt ?? null, order.partialedBy ?? null,
         order.reopenedAt ?? null, order.reopenedBy ?? null, order.workingPalletId,
         JSON.stringify(pallets), order.notes ?? null, order.createdAt ?? null,
@@ -467,9 +631,14 @@ export async function saveSystemDiff(
         document.mimeType, document.size, document.pricesRedacted, document.recognitionSource,
         document.recognitionNote ?? null, document.jobIdNumber ?? null,
         JSON.stringify(
-          (await quarantinedPayload(client, "purchase_documents", document.id, "lines")) ??
-            document.lines ??
-            [],
+          (await payloadForSave(
+            client,
+            "purchase_documents",
+            document.id,
+            "lines",
+            document.lines ?? [],
+            (original) => parseDocumentLinesResult(original).value ?? [],
+          )) ?? [],
         ), document.inboundLoadId ?? null, document.createdAt,
         document.createdBy ?? null, asDivision(document.division),
       ],
@@ -478,9 +647,29 @@ export async function saveSystemDiff(
 
   for (const order of parsed.shippingOrders) {
     const pallets =
-      (await quarantinedPayload(client, "shipping_orders", order.id, "pallets")) ??
-      order.pallets ??
-      [];
+      (await payloadForSave(
+        client,
+        "shipping_orders",
+        order.id,
+        "pallets",
+        order.pallets ?? [],
+        (original) => parseStoredPalletsResult(original).value,
+      )) ?? [];
+    const delivery = await payloadForSave(
+      client,
+      "shipping_orders",
+      order.id,
+      "delivery",
+      order.delivery ?? null,
+      (original) => parseDeliveryResult(original).value ?? null,
+    );
+    const status = await statusForSave(
+      client,
+      "shipping_orders",
+      order.id,
+      order.status,
+      SHIPPING_STATUSES,
+    );
     await client.query(
       `INSERT INTO shipping_orders (
          id, shipped_at, customer, shipment_number, carrier_outbound, shipper_name,
@@ -500,14 +689,10 @@ export async function saveSystemDiff(
         order.id, order.shippedAt, order.customer, order.shipmentNumber, order.carrierOutbound,
         order.shipperName, order.loadPalletCount, order.waitingOnItems,
         JSON.stringify(order.itemsInJeopardy ?? []),
-        (await quarantinedPayload(client, "shipping_orders", order.id, "status")) ?? order.status,
+        status ?? order.status,
         JSON.stringify(pallets),
         order.notes ?? null,
-        (await quarantinedPayload(client, "shipping_orders", order.id, "delivery"))
-          ? JSON.stringify(await quarantinedPayload(client, "shipping_orders", order.id, "delivery"))
-          : order.delivery
-            ? JSON.stringify(order.delivery)
-            : null,
+        delivery == null ? null : JSON.stringify(delivery),
         order.createdAt ?? null, order.updatedAt ?? null, order.createdBy ?? null,
         asDivision(order.division),
       ],
@@ -583,11 +768,22 @@ export async function saveSystemDiff(
     ],
   );
 
-  await client.query("DELETE FROM license_plate_registry");
-  for (const row of licensePlateRegistryRows(parsed)) {
+  const plateRows = licensePlateRegistryRows(parsed);
+  for (const row of plateRows) {
     await client.query(
-      `INSERT INTO license_plate_registry (number, owner_kind, owner_id) VALUES ($1, $2, $3)`,
+      `INSERT INTO license_plate_registry (number, owner_kind, owner_id) VALUES ($1, $2, $3)
+       ON CONFLICT (number) DO UPDATE SET
+         owner_kind = EXCLUDED.owner_kind,
+         owner_id = EXCLUDED.owner_id`,
       [row.number, row.ownerKind, row.ownerId],
+    );
+  }
+  if (plateRows.length === 0) {
+    await client.query("DELETE FROM license_plate_registry");
+  } else {
+    await client.query(
+      "DELETE FROM license_plate_registry WHERE NOT (number = ANY($1::text[]))",
+      [plateRows.map((row) => row.number)],
     );
   }
 
@@ -684,8 +880,47 @@ export async function saveSystemDiff(
   await deleteMissing(client, "sites", parsed.sites.map((row) => row.id));
   await deleteMissing(client, "rooms", parsed.rooms.map((row) => row.id));
   // Users are deactivated rather than deleted so actor foreign keys stay valid.
+  const keptUsers = parsed.users.map((user) => user.id);
+  if (keptUsers.length === 0) {
+    await client.query("UPDATE users SET is_active = false WHERE is_active = true");
+  } else {
+    await client.query(
+      "UPDATE users SET is_active = false WHERE is_active = true AND NOT (id = ANY($1::uuid[]))",
+      [keptUsers],
+    );
+  }
 
-  const storedTransactions = await client.query("SELECT * FROM inventory_transactions");
+  await client.query(
+    `DELETE FROM inventory_json_quarantine AS quarantine
+     WHERE (owner_table = 'inventory_items' AND NOT EXISTS (
+       SELECT 1 FROM inventory_items WHERE id = quarantine.owner_id
+     ))
+     OR (owner_table = 'receiving_orders' AND NOT EXISTS (
+       SELECT 1 FROM receiving_orders WHERE id = quarantine.owner_id
+     ))
+     OR (owner_table = 'shipping_orders' AND NOT EXISTS (
+       SELECT 1 FROM shipping_orders WHERE id = quarantine.owner_id
+     ))
+     OR (owner_table = 'purchase_orders' AND NOT EXISTS (
+       SELECT 1 FROM purchase_orders WHERE id = quarantine.owner_id
+     ))
+     OR (owner_table = 'purchase_documents' AND NOT EXISTS (
+       SELECT 1 FROM purchase_documents WHERE id = quarantine.owner_id
+     ))`,
+  );
+
+  const referencedSites = await client.query<{ site_id: string }>(
+    `SELECT DISTINCT site_id FROM inventory_transactions
+     WHERE site_id IS NOT NULL AND NOT (site_id = ANY($1::uuid[]))`,
+    [parsed.sites.map((site) => site.id)],
+  );
+  if ((referencedSites.rowCount ?? 0) > 0) {
+    throw new Error("A site referenced by the stock log cannot be deleted.");
+  }
+
+  const storedTransactions = await client.query(
+    "SELECT * FROM inventory_transactions ORDER BY occurred_at, id",
+  );
   const partitionSource = {
     ...parsed,
     transactions: storedTransactions.rows.map(mapTransaction),

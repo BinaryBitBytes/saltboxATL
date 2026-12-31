@@ -27,6 +27,7 @@ export const MIGRATIONS = [
   { id: "021_inventory_allocations", file: "021_inventory_allocations.sql" },
   { id: "022_data_integrity", file: "022_data_integrity.sql" },
   { id: "023_legacy_transaction_types", file: "023_legacy_transaction_types.sql" },
+  { id: "024_actor_and_legacy_types", file: "024_actor_and_legacy_types.sql" },
 ] as const;
 
 /** Distinct from the inventory write lock so migrations and writers do not share a key. */
@@ -246,7 +247,12 @@ export async function acquireAdvisoryLock(
 }
 
 export function autoMigrateEnabled(): boolean {
-  return process.env.SALTBOX_AUTO_MIGRATE !== "false";
+  const flag = process.env.SALTBOX_AUTO_MIGRATE?.trim();
+  if (flag === "false") return false;
+  if (flag === "true") return true;
+  // Production Postgres fails closed unless an operator opts into runtime migration.
+  if (process.env.SALTBOX_REQUIRE_POSTGRES === "true") return false;
+  return true;
 }
 
 export async function pendingMigrationIds(client: PoolClient): Promise<string[]> {

@@ -1,7 +1,7 @@
 "use client";
 
 import { T } from "@/frontend/client/language";
-import { useEffect, useState, useTransition } from "react";
+import { useState, useTransition } from "react";
 import type { InboundReviewDraft } from "@/lib/documents/apply";
 import { useRouter } from "next/navigation";
 import { saveBuyerPurchaseOrder } from "@/backend/server/serverAction";
@@ -49,10 +49,12 @@ export function BuyerPoForm({
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
-  const [purchaseOrderNumber, setPurchaseOrderNumber] = useState("");
+  const [purchaseOrderNumber, setPurchaseOrderNumber] = useState(
+    draft?.purchaseOrderNumber ?? "",
+  );
   const [projectId, setProjectId] = useState("");
-  const [jobIdNumber, setJobIdNumber] = useState("");
-  const [vendor, setVendor] = useState("");
+  const [jobIdNumber, setJobIdNumber] = useState(draft?.jobIdNumber ?? "");
+  const [vendor, setVendor] = useState(draft?.vendor ?? "");
   const [carrier, setCarrier] = useState("");
   const [buyerName, setBuyerName] = useState("");
   const [expectedArrival, setExpectedArrival] = useState(localDateTimeValue());
@@ -60,30 +62,20 @@ export function BuyerPoForm({
   const [status, setStatus] = useState<"expected" | "in-transit" | "cancelled">(
     "expected",
   );
-  const [notes, setNotes] = useState("");
-  const [lines, setLines] = useState<LineDraft[]>([emptyLine()]);
+  const [notes, setNotes] = useState(draft?.notes ?? "");
+  const [lines, setLines] = useState<LineDraft[]>(
+    draft && draft.lines.length > 0
+      ? draft.lines.map((line) => ({
+          key: nextLineKey(),
+          sku: line.sku,
+          upc: line.upc,
+          description: line.description,
+          quantity: String(line.quantity),
+        }))
+      : [emptyLine()],
+  );
   const [confirmLargeInput, setConfirmLargeInput] = useState(false);
   const [confirmationQuantity, setConfirmationQuantity] = useState<number | "">("");
-
-  useEffect(() => {
-    if (!draft) return;
-    setPurchaseOrderNumber(draft.purchaseOrderNumber);
-    setVendor(draft.vendor);
-    setJobIdNumber(draft.jobIdNumber);
-    setNotes(draft.notes);
-    setLines(
-      draft.lines.length > 0
-        ? draft.lines.map((line) => ({
-            key: nextLineKey(),
-            sku: line.sku,
-            upc: line.upc,
-            description: line.description,
-            quantity: String(line.quantity),
-          }))
-        : [emptyLine()],
-    );
-    setError(null);
-  }, [draft]);
 
   const expectedUnits = lines.reduce(
     (sum, line) => sum + (Number(line.quantity) || 0),

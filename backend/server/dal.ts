@@ -13,12 +13,7 @@ import {
 import { restoreSessionAccount } from "@/lib/auth/session-account";
 import { SESSION_COOKIE, verifySessionToken } from "@/lib/auth/token";
 import type { PublicUser } from "@/lib/inventory-schema";
-import { enterActor, runWithActor } from "@/lib/inventory/actor";
-
-function bindUserActor(user: PublicUser): PublicUser {
-  enterActor({ kind: "user", userId: user.id, displayName: user.name });
-  return user;
-}
+import { runWithActor } from "@/lib/inventory/actor";
 
 export { toPublicUser } from "@/lib/validation/user-security";
 
@@ -35,10 +30,25 @@ export async function requireUser(): Promise<PublicUser> {
   if (!user) {
     redirect("/login");
   }
-  return bindUserActor(user);
+  return user;
 }
 
 export function runAsUser<T>(user: PublicUser, work: () => T): T {
+  return runWithActor(
+    { kind: "user", userId: user.id, displayName: user.name },
+    work,
+  );
+}
+
+/** Run work as the signed-in user, or as the system actor when no session is present. */
+export async function runWithSessionActor<T>(work: () => Promise<T>): Promise<T> {
+  let user: PublicUser | null = null;
+  try {
+    user = await getSessionUser();
+  } catch {
+    user = null;
+  }
+  if (!user) return work();
   return runWithActor(
     { kind: "user", userId: user.id, displayName: user.name },
     work,
@@ -52,7 +62,7 @@ export async function requirePermission(
   if (!hasPermission(user.role, permission)) {
     redirect("/");
   }
-  return bindUserActor(user);
+  return user;
 }
 
 export async function requireAnyPermission(
@@ -62,7 +72,7 @@ export async function requireAnyPermission(
   if (!hasAnyPermission(user.role, permissions)) {
     redirect("/");
   }
-  return bindUserActor(user);
+  return user;
 }
 
 export async function requireApiUser(): Promise<PublicUser> {
@@ -70,7 +80,7 @@ export async function requireApiUser(): Promise<PublicUser> {
   if (!user) {
     throw new ServiceError("Sign in required.", 401);
   }
-  return bindUserActor(user);
+  return user;
 }
 
 export async function requireApiPermission(
@@ -80,7 +90,7 @@ export async function requireApiPermission(
   if (!hasPermission(user.role, permission)) {
     throw new ServiceError("You do not have permission to do that.", 403);
   }
-  return bindUserActor(user);
+  return user;
 }
 
 export function withCreatedBy(

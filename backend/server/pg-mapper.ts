@@ -133,10 +133,6 @@ export function parseBackorderLinesResult(
   };
 }
 
-function parseBackorderLines(raw: unknown): ReceivingOrder["backorderLines"] {
-  return parseBackorderLinesResult(raw).value;
-}
-
 export function parseStoredPallets(raw: unknown): Pallet[] {
   return parseStoredPalletsResult(raw).value;
 }
@@ -356,6 +352,13 @@ export function storedCartonsResult(value: unknown): StoredJsonParse<InventoryIt
   if (parsed == null) return { value: undefined, invalid: false };
   if (!Array.isArray(parsed)) {
     return { value: undefined, invalid: true, error: "Stored cartons are not an array." };
+  }
+  if (parsed.length > 500) {
+    return {
+      value: undefined,
+      invalid: true,
+      error: "Stored cartons exceed 500 entries.",
+    };
   }
   const cartons: NonNullable<InventoryItem["cartons"]> = [];
   let invalid = false;
