@@ -4,7 +4,13 @@ import { createId } from "@/backend/server/helperUtils";
 import { pushStockHistory } from "@/lib/inventory/stock-log";
 import { inventoryKey } from "@/lib/inventory/keys";
 import { mergeDivision, scopeSystem } from "@/lib/divisions";
-import { partitionSiteDatabases } from "@/lib/sites/database";
+import {
+  commitWorkingCopy,
+  mergeSite,
+  openDivisionWorkingCopy,
+  partitionSiteDatabases,
+  scopeToSite,
+} from "@/lib/sites/database";
 import { findPurchaseOrder } from "@/lib/purchase-orders";
 import {
   findCartonMismatches,
@@ -24,7 +30,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { persistToJson, readJsonFile } from "@/backend/server/json-store";
-import { enqueueJsonWrite } from "@/backend/server/site-files";
+import { enqueueJsonWrite, persistCatalog, readAllSiteDocuments, readCatalogFile } from "@/backend/server/site-files";
 import { recoverInventoryJson } from "@/backend/server/recover-json";
 import { receivingStatusOrDraft } from "@/backend/server/pg-mapper";
 import { LIMITS } from "@/lib/validation/limits";
@@ -99,9 +105,165 @@ describe("data integrity protections", () => {
     expect(seed.transactions.some((entry) => entry.id === orphan.id)).to.equal(true);
   });
 
+  it("keeps a new site-less log row through mergeSite and JSON commit", () => {
+    const seed = createSeedSystem();
+    const siteId = seed.sites?.[0]?.id;
+    expect(siteId).to.be.a("string");
+    const divisionView = openDivisionWorkingCopy(seed, "hyperscale", partitionSiteDatabases(seed));
+    const working = scopeToSite(divisionView, siteId!, { includeUnscoped: true });
+    const orphan = {
+      id: createId(),
+      type: "dock-freight-delete",
+      occurredAt: "2026-01-02T03:04:00Z",
+      sku: "PO-1",
+      batch: null,
+      inventoryItemId: null,
+      locationId: null,
+      destinationLocationId: null,
+      quantityDelta: 0,
+      referenceType: "dock-freight-delete",
+      division: "hyperscale",
+    } as InventoryTransaction;
+    working.transactions.unshift(orphan);
+    const merged = mergeSite(divisionView, working, siteId!);
+    expect(merged.transactions.some((entry) => entry.id === orphan.id)).to.equal(true);
+    const committed = commitWorkingCopy(seed, merged, "hyperscale", siteId!);
+    expect((committed.catalog.transactions ?? []).some((entry) => entry.id === orphan.id)).to.equal(true);
+  });
+
+  it("persists a site-less log row in JSON mode", async function () {
+    if (usesPostgres()) this.skip();
+    const directory = await mkdtemp(path.join(os.tmpdir(), "saltbox-unscoped-log-"));
+    const previous = process.env.SALTBOX_JSON_DATA_DIR;
+    process.env.SALTBOX_JSON_DATA_DIR = directory;
+    try {
+      const seed = createSeedSystem();
+      const siteId = seed.sites?.[0]?.id;
+      expect(siteId).to.be.a("string");
+      const { writePartition } = await import("@/backend/server/site-files");
+      await writePartition(seed);
+      const catalog = await readCatalogFile();
+      const divisionView = openDivisionWorkingCopy(
+        catalog,
+        "hyperscale",
+        await readAllSiteDocuments(),
+      );
+      const working = scopeToSite(divisionView, siteId!, { includeUnscoped: true });
+      const orphanId = createId();
+      working.transactions.unshift({
+        id: orphanId,
+        type: "dock-freight-delete",
+        occurredAt: "2026-01-02T03:04:00Z",
+        sku: "PO-1",
+        batch: null,
+        inventoryItemId: null,
+        locationId: null,
+        destinationLocationId: null,
+        quantityDelta: 0,
+        referenceType: "dock-freight-delete",
+        division: "hyperscale",
+      } as InventoryTransaction);
+      const merged = mergeSite(divisionView, working, siteId!);
+      const committed = commitWorkingCopy(catalog, merged, "hyperscale", siteId!);
+      await persistCatalog(committed.catalog, catalog.storeVersion ?? 0, committed.sites);
+      const saved = await readCatalogFile();
+      expect((saved.transactions ?? []).some((entry) => entry.id === orphanId)).to.equal(true);
+    } finally {
+      if (previous === undefined) delete process.env.SALTBOX_JSON_DATA_DIR;
+      else process.env.SALTBOX_JSON_DATA_DIR = previous;
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("persists a site-less log row in Postgres", async function () {
+    if (!usesPostgres()) this.skip();
+    const orphanId = createId();
+    await updatePostgres((full) => {
+      const siteId = full.sites?.[0]?.id;
+      if (!siteId) throw new Error("missing site");
+      const divisionScoped = scopeSystem(full, "hyperscale");
+      const siteScoped = scopeToSite(divisionScoped, siteId, { includeUnscoped: true });
+      siteScoped.transactions.unshift({
+        id: orphanId,
+        type: "dock-freight-delete",
+        occurredAt: "2026-01-02T03:04:00Z",
+        sku: "PO-1",
+        batch: null,
+        inventoryItemId: null,
+        locationId: null,
+        destinationLocationId: null,
+        quantityDelta: 0,
+        referenceType: "dock-freight-delete",
+        division: "hyperscale",
+      } as InventoryTransaction);
+      const merged = mergeSite(divisionScoped, siteScoped, siteId);
+      mergeDivision(full, merged, "hyperscale");
+    });
+    const loaded = await readFromPostgres({ transactionLimit: null });
+    expect(loaded.transactions.some((entry) => entry.id === orphanId)).to.equal(true);
+  });
+
+  it("saves a site file after restoring quarantined cartons", async function () {
+    if (usesPostgres()) this.skip();
+    const directory = await mkdtemp(path.join(os.tmpdir(), "saltbox-catalog-quarantine-"));
+    const previousData = process.env.SALTBOX_JSON_DATA_DIR;
+    const previousSites = process.env.SALTBOX_SITE_DATABASE_DIR;
+    process.env.SALTBOX_JSON_DATA_DIR = directory;
+    process.env.SALTBOX_SITE_DATABASE_DIR = path.join(directory, "site-databases");
+    try {
+      const seed = createSeedSystem();
+      const item = seed.inventoryItems[0];
+      const site = seed.sites?.[0];
+      expect(item).to.not.equal(undefined);
+      expect(site).to.not.equal(undefined);
+      const { writePartition } = await import("@/backend/server/site-files");
+      await writePartition(seed);
+      const documents = await readAllSiteDocuments();
+      const document = documents.find((entry) =>
+        entry.inventoryItems.some((row) => row.id === item!.id),
+      );
+      expect(document).to.not.equal(undefined);
+      const bad = { licensePlateNumber: "bad", quantity: 1 };
+      document!.inventoryItems = document!.inventoryItems.map((row) =>
+        row.id === item!.id ? { ...row, cartons: [bad] as never } : row,
+      );
+      const { writeFile, readFile } = await import("node:fs/promises");
+      const databaseName = document!.databaseName;
+      await writeFile(
+        path.join(directory, "site-databases", `${databaseName}.json`),
+        `${JSON.stringify(document, null, 2)}\n`,
+      );
+      const { readSiteDatabaseFile } = await import("@/backend/server/site-files");
+      await readSiteDatabaseFile(databaseName);
+      const catalog = await readCatalogFile();
+      await persistCatalog(catalog, catalog.storeVersion ?? 0, await readAllSiteDocuments());
+      const saved = JSON.parse(
+        await readFile(path.join(directory, "site-databases", `${databaseName}.json`), "utf8"),
+      ) as { inventoryItems: Array<{ id: string; cartons?: unknown }> };
+      const savedItem = saved.inventoryItems.find((entry) => entry.id === item!.id);
+      expect(savedItem?.cartons).to.deep.equal([bad]);
+    } finally {
+      if (previousData === undefined) delete process.env.SALTBOX_JSON_DATA_DIR;
+      else process.env.SALTBOX_JSON_DATA_DIR = previousData;
+      if (previousSites === undefined) delete process.env.SALTBOX_SITE_DATABASE_DIR;
+      else process.env.SALTBOX_SITE_DATABASE_DIR = previousSites;
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("flags invalid stored pallets and backorder lines without throwing", () => {
     const pallets = parseStoredPalletsResult([{ id: "bad" }]);
     expect(pallets.invalid).to.equal(true);
+    expect(parseStoredPalletsResult(null).invalid).to.equal(true);
+    expect(parseBackorderLinesResult(null).invalid).to.equal(true);
+    const badCases = parseStoredPalletsResult([
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+        palletNumber: "P1",
+        cases: "not-an-array",
+      },
+    ]);
+    expect(badCases.invalid).to.equal(true);
     const backorder = parseBackorderLinesResult([{ nope: true }]);
     expect(backorder.invalid).to.equal(true);
   });
@@ -216,7 +378,7 @@ describe("data integrity protections", () => {
   });
 
   it("flags an invalid receiving status instead of crashing the mapper", () => {
-    expect(receivingStatusOrDraft("not-a-status")).to.equal("draft");
+    expect(receivingStatusOrDraft("not-a-status")).to.equal("not-a-status");
   });
 
   it("keeps invalid JSON cartons on disk after an unrelated save", async () => {
@@ -268,6 +430,51 @@ describe("data integrity protections", () => {
       ],
     });
     expect(recovered.inventoryItems.length).to.equal(seed.inventoryItems.length);
+  });
+
+  it("refuses to rewrite site files when the manifest version is newer", async function () {
+    if (usesPostgres()) this.skip();
+    const directory = await mkdtemp(path.join(os.tmpdir(), "saltbox-manifest-v2-"));
+    const previousData = process.env.SALTBOX_JSON_DATA_DIR;
+    const previousSites = process.env.SALTBOX_SITE_DATABASE_DIR;
+    process.env.SALTBOX_JSON_DATA_DIR = directory;
+    process.env.SALTBOX_SITE_DATABASE_DIR = path.join(directory, "site-databases");
+    try {
+      const seed = createSeedSystem();
+      const { writePartition, ensureSiteDatabases } = await import("@/backend/server/site-files");
+      await writePartition(seed);
+      const manifestPath = path.join(directory, "site-databases", "manifest.json");
+      const { readFile, writeFile } = await import("node:fs/promises");
+      const beforeManifest = await readFile(manifestPath, "utf8");
+      const siteFiles = (await import("node:fs/promises")).readdir;
+      const names = await siteFiles(path.join(directory, "site-databases"));
+      const beforeSites = new Map<string, string>();
+      for (const name of names) {
+        if (!name.endsWith(".json") || name === "manifest.json") continue;
+        beforeSites.set(name, await readFile(path.join(directory, "site-databases", name), "utf8"));
+      }
+      await writeFile(
+        manifestPath,
+        `${JSON.stringify({ version: 2, databases: JSON.parse(beforeManifest).databases }, null, 2)}\n`,
+      );
+      let failed = false;
+      try {
+        await ensureSiteDatabases();
+      } catch {
+        failed = true;
+      }
+      expect(failed).to.equal(true);
+      expect(await readFile(manifestPath, "utf8")).to.include('"version": 2');
+      for (const [name, contents] of beforeSites) {
+        expect(await readFile(path.join(directory, "site-databases", name), "utf8")).to.equal(contents);
+      }
+    } finally {
+      if (previousData === undefined) delete process.env.SALTBOX_JSON_DATA_DIR;
+      else process.env.SALTBOX_JSON_DATA_DIR = previousData;
+      if (previousSites === undefined) delete process.env.SALTBOX_SITE_DATABASE_DIR;
+      else process.env.SALTBOX_SITE_DATABASE_DIR = previousSites;
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("keeps a line with more than 500 cartons readable", () => {
@@ -426,6 +633,51 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
     expect(nextSum).to.equal(versionSum);
   });
 
+  it("finds an adjustment older than the newest 500 log rows", async function () {
+    if (!usesPostgres()) this.skip();
+    const adjustmentId = createId();
+    const pool = createPool(unpooledDatabaseUrl()!);
+    try {
+      await pool.query(
+        `INSERT INTO inventory_transactions (
+           id, type, occurred_at, sku, quantity_delta, reference_type, reference_id, division, actor_kind
+         ) VALUES ($1, 'adjustment', '2020-01-01T00:00:00Z', 'OLD', 1, 'adjustment', $2, 'hyperscale', 'system')`,
+        [createId(), adjustmentId],
+      );
+      for (let index = 0; index < 501; index += 1) {
+        await pool.query(
+          `INSERT INTO inventory_transactions (
+             id, type, occurred_at, sku, quantity_delta, division, actor_kind
+           ) VALUES ($1, 'import', now(), 'NEW', 0, 'hyperscale', 'system')`,
+          [createId()],
+        );
+      }
+      const { adjustmentExists } = await import("@/backend/server/pg-store");
+      expect(await adjustmentExists(adjustmentId)).to.equal(true);
+      const recent = await readFromPostgres({ transactionLimit: 500 });
+      expect(
+        recent.transactions.some((entry) => entry.referenceId === adjustmentId),
+      ).to.equal(false);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it("deletes one inventory item without removing the others", async function () {
+    if (!usesPostgres()) this.skip();
+    const before = await readFromPostgres({ transactionLimit: null });
+    const victim = before.inventoryItems[0];
+    if (!victim || before.inventoryItems.length < 2) this.skip();
+    await updatePostgres((system) => {
+      system.inventoryItems = system.inventoryItems.filter((item) => item.id !== victim!.id);
+    });
+    const after = await readFromPostgres({ transactionLimit: null });
+    expect(after.inventoryItems.some((item) => item.id === victim!.id)).to.equal(false);
+    expect(after.inventoryItems.length).to.equal(before.inventoryItems.length - 1);
+    expect(after.locations.length).to.equal(before.locations.length);
+    expect(after.users.length).to.equal(before.users.length);
+  });
+
   it("round-trips a targeted save without dropping allocations or plates", async function () {
     if (!usesPostgres()) this.skip();
     const loaded = await readFromPostgres();
@@ -479,7 +731,7 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
           )
         `);
         for (const migration of MIGRATIONS) {
-          if (migration.id.startsWith("022") || migration.id.startsWith("023") || migration.id.startsWith("024")) {
+          if (/^02[2-9]_/.test(migration.id)) {
             continue;
           }
           const sql = await readFile(path.join(process.cwd(), "backend/db", migration.file), "utf8");
@@ -560,17 +812,28 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
         "SELECT quantity_after FROM inventory_transactions WHERE id = $1",
         [unbalancedId],
       );
-      expect(balanced.rows[0]?.quantity_after).to.equal(6);
-      const statuses = await pool.query<{ status: string }>(
-        "SELECT status FROM receiving_orders WHERE id = $1",
+      expect(balanced.rows[0]?.quantity_after).to.equal(9);
+      const corrected = await pool.query<{ quantity_after_corrected: number }>(
+        "SELECT quantity_after_corrected FROM inventory_transactions WHERE id = $1",
+        [unbalancedId],
+      );
+      expect(corrected.rows[0]?.quantity_after_corrected).to.equal(6);
+      const statuses = await pool.query<{ status: string; status_needs_review: boolean }>(
+        "SELECT status, status_needs_review FROM receiving_orders WHERE id = $1",
         [receivingId],
       );
-      expect(statuses.rows[0]?.status).to.equal("draft");
+      expect(statuses.rows[0]?.status).to.equal("partially-received");
+      expect(statuses.rows[0]?.status_needs_review).to.equal(true);
       const items = await pool.query<{ quantity: number }>(
         "SELECT quantity FROM inventory_items WHERE sku = 'CAT6'",
       );
       expect(items.rowCount).to.equal(1);
-      expect(items.rows[0]?.quantity).to.equal(9);
+      expect(items.rows[0]?.quantity).to.equal(7);
+      const flagged = await pool.query<{ notes: string }>(
+        "SELECT notes FROM inventory_duplicate_merge_log WHERE merged_id = $1",
+        [jsonOnlyId],
+      );
+      expect(flagged.rows[0]?.notes).to.match(/Live quantity was not changed/);
       const saveClient = await pool.connect();
       try {
         const system = await loadSystem(saveClient, { overlaySiteDatabases: false });

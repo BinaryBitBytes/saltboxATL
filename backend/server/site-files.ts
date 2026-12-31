@@ -1,6 +1,6 @@
 import { mkdir, readFile } from "node:fs/promises";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { commitFilesAtomic, writeFileAtomic } from "@/backend/server/atomic-write";
+import { commitFilesAtomic, replayCommitJournals, writeFileAtomic } from "@/backend/server/atomic-write";
 import { recoverInventoryJson } from "@/backend/server/recover-json";
 import { ConflictError } from "@/backend/server/persist-errors";
 import path from "node:path";
@@ -109,7 +109,7 @@ async function readManifest(): Promise<Manifest | null> {
     const raw = await readFile(manifestPath(), "utf8");
     const parsed = JSON.parse(raw) as Manifest;
     if (!parsed || parsed.version !== PARTITION_VERSION || !Array.isArray(parsed.databases)) {
-      return null;
+      throw new Error("Site database manifest is not a supported version. The file was left unchanged.");
     }
     return parsed;
   } catch (error) {
@@ -125,7 +125,12 @@ export async function readAllSiteDocuments(): Promise<SiteDatabaseDocument[]> {
   for (const entry of manifest.databases) {
     if (!isSiteDatabaseName(entry.databaseName)) continue;
     const document = await readSiteDatabaseFile(entry.databaseName);
-    if (document) documents.push(document);
+    if (!document) {
+      throw new Error(
+        `Site database ${entry.databaseName} is listed in the manifest but the file is missing.`,
+      );
+    }
+    documents.push(document);
   }
   return documents;
 }
@@ -169,6 +174,8 @@ export async function writePartition(system: InventorySystem): Promise<Inventory
 }
 
 async function ensureUnlocked(): Promise<void> {
+  await replayCommitJournals(jsonDataDir());
+  await replayCommitJournals(siteDatabaseDirectory());
   const manifest = await readManifest();
   const raw = await readJsonFile();
   if (!raw) {
@@ -230,10 +237,11 @@ async function persistCatalogUnlocked(
   expectedVersion?: number,
   siteDocuments: readonly SiteDatabaseDocument[] = [],
 ): Promise<void> {
+  await replayCommitJournals(jsonDataDir());
+  await replayCommitJournals(siteDatabaseDirectory());
   const { restoreJsonQuarantine } = await import("@/backend/server/json-quarantine");
-  const parsed = InventorySystemSchema.parse(
-    withoutSiteInventory(await restoreJsonQuarantine(catalog)),
-  );
+  const restoredCatalog = await restoreJsonQuarantine(catalog);
+  const parsed = withoutSiteInventory(restoredCatalog);
   if (expectedVersion != null) {
     const current = await readJsonFile();
     const currentVersion = current?.storeVersion ?? 0;
@@ -241,6 +249,8 @@ async function persistCatalogUnlocked(
       throw new ConflictError("The inventory file changed. Reload and try again.");
     }
     parsed.storeVersion = expectedVersion + 1;
+  } else if (parsed.storeVersion == null) {
+    parsed.storeVersion = restoredCatalog.storeVersion ?? 1;
   }
   const manifest: Manifest = {
     version: PARTITION_VERSION,
@@ -258,10 +268,10 @@ async function persistCatalogUnlocked(
         const restored = await restoreJsonQuarantine({
           inventoryItems: document.inventoryItems,
         } as InventorySystem);
-        const next = parseSiteDatabase({
+        const next = {
           ...document,
           inventoryItems: restored.inventoryItems ?? document.inventoryItems,
-        });
+        };
         return {
           path: documentPath(next.databaseName),
           contents: `${JSON.stringify(next, null, 2)}\n`,

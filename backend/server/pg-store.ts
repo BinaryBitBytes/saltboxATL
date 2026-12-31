@@ -194,6 +194,13 @@ async function loadSeededSystem(
       await client.query("ROLLBACK TO SAVEPOINT seed_users");
     }
   }
+  const versions = await client.query<{ id: string; version: number }>(
+    "SELECT id, version FROM inventory_items",
+  );
+  const versionById = new Map(versions.rows.map((row) => [row.id, Number(row.version) || 1]));
+  for (const item of system.inventoryItems) {
+    item.version = versionById.get(item.id) ?? item.version ?? 1;
+  }
   return system;
 }
 
@@ -272,4 +279,45 @@ async function loadStockLog(
     `SELECT * FROM inventory_transactions ${where} ORDER BY occurred_at, id`,
     params,
   );
+}
+
+export async function adjustmentExists(ownerId: string): Promise<boolean> {
+  const { getPool } = await import("@/backend/server/db");
+  const result = await getPool().query(
+    `SELECT 1
+     FROM inventory_transactions
+     WHERE reference_type = 'adjustment' AND reference_id = $1
+     LIMIT 1`,
+    [ownerId],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+export async function countDockFreightDeletes(day: string): Promise<number> {
+  const { getPool } = await import("@/backend/server/db");
+  const result = await getPool().query<{ count: string }>(
+    `SELECT count(*)::text AS count
+     FROM inventory_transactions
+     WHERE reference_type = 'dock-freight-delete'
+       AND occurred_at >= $1::date
+       AND occurred_at < ($1::date + interval '1 day')`,
+    [day],
+  );
+  return Number(result.rows[0]?.count ?? 0);
+}
+
+export async function loadDockPutawayRows(
+  orderIds: readonly string[],
+): Promise<InventorySystem["transactions"]> {
+  if (orderIds.length === 0) return [];
+  const { getPool } = await import("@/backend/server/db");
+  const result = await getPool().query(
+    `SELECT * FROM inventory_transactions
+     WHERE reference_type = 'receiving-order'
+       AND type = 'putaway'
+       AND quantity_delta > 0
+       AND reference_id = ANY($1::uuid[])`,
+    [orderIds],
+  );
+  return result.rows.map((row) => mapTransaction(row));
 }

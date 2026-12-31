@@ -11,7 +11,7 @@ import { PhotoFileNameSchema } from "@/lib/inventory-schema";
 import { createId, nowIso } from "@/backend/server/helperUtils";
 import { parseWithSchema } from "@/backend/server/safeParsing";
 import { ServiceError } from "@/backend/server/inventory-service";
-import { readSystem, updateSystem } from "@/backend/server/store";
+import { readFullLogSystem, readSystem, updateSystem } from "@/backend/server/store";
 import {
   deletePhotoFile,
   readPhotoFile,
@@ -21,6 +21,20 @@ import { assertPhotoBytes, assertPhotoCollectionRoom } from "@/lib/photos/image"
 import { photosForOwner, photosForOwnerKind } from "@/lib/photos/query";
 import { resolvePhotoOwner } from "@/lib/photos/owner";
 import { OptionalNotesSchema } from "@/lib/validation/fields";
+
+async function assertAdjustmentOwner(ownerId: string): Promise<void> {
+  const { usesPostgres } = await import("@/backend/server/db");
+  if (usesPostgres()) {
+    const { adjustmentExists } = await import("@/backend/server/pg-store");
+    if (!(await adjustmentExists(ownerId))) {
+      throw new ServiceError("Damage / adjustment record was not found.", 404);
+    }
+    return;
+  }
+  const system = await readFullLogSystem();
+  const owner = resolvePhotoOwner(system, "adjustment", ownerId);
+  if (!owner.ok) throw new ServiceError(owner.error, 404);
+}
 
 export type PhotoUploadInput = {
   ownerType: unknown;
@@ -90,9 +104,12 @@ export async function attachPhotoRecord(
   await writePhotoFile(photo.id, photo.mimeType, input.bytes);
 
   try {
+    if (ownerType === "adjustment") {
+      await assertAdjustmentOwner(ownerId);
+    }
     return await updateSystem((system) => {
       const owner = resolvePhotoOwner(system, ownerType, ownerId);
-      if (!owner.ok) {
+      if (!owner.ok && ownerType !== "adjustment") {
         throw new ServiceError(owner.error, 404);
       }
       if (!system.photos) system.photos = [];
@@ -124,7 +141,8 @@ export async function listPhotoRecords(
   ownerType: PhotoOwnerType,
   ownerId: string,
 ): Promise<PhotoAttachment[]> {
-  const system = await readSystem();
+  if (ownerType === "adjustment") await assertAdjustmentOwner(ownerId);
+  const system = ownerType === "adjustment" ? await readFullLogSystem() : await readSystem();
   const owner = resolvePhotoOwner(system, ownerType, ownerId);
   if (!owner.ok) {
     throw new ServiceError(owner.error, 404);

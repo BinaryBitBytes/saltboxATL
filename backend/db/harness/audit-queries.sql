@@ -1457,6 +1457,54 @@ WHERE NOT COALESCE((
 ), FALSE)
 ORDER BY database_name, collection, record_id, field;
 
+-- 6h. Quantity delta if migration 022 folds duplicate stock into the keeper
+-- Informational. Approve the projected total before migrating.
+-- Table duplicates add every non-keeper quantity. Site-JSON-only rows add a
+-- quantity only when the JSON id is absent from inventory_items and the stock
+-- key matches a live row, which is the fold 022 performs.
+WITH ranked AS (
+  SELECT
+    quantity,
+    ROW_NUMBER() OVER (
+      PARTITION BY division, lower(trim(sku)), lower(trim(COALESCE(NULLIF(trim(batch), ''), ''))), location_id
+      ORDER BY updated_at NULLS LAST, id
+    ) AS rank
+  FROM inventory_items
+),
+site_items AS (
+  SELECT sd.division AS site_division, e.value AS item
+  FROM site_databases sd
+  CROSS JOIN LATERAL jsonb_array_elements(
+    CASE WHEN jsonb_typeof(sd.payload -> 'inventoryItems') = 'array'
+      THEN sd.payload -> 'inventoryItems'
+      ELSE '[]'::jsonb
+    END
+  ) AS e(value)
+),
+json_only AS (
+  SELECT COALESCE((item ->> 'quantity')::int, 0) AS quantity
+  FROM site_items
+  WHERE NOT EXISTS (
+    SELECT 1 FROM inventory_items stored WHERE stored.id::text = item ->> 'id'
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM inventory_items live
+    WHERE live.division = COALESCE(item ->> 'division', site_division)
+      AND lower(trim(live.sku)) = lower(trim(item ->> 'sku'))
+      AND lower(trim(COALESCE(NULLIF(trim(live.batch), ''), ''))) = lower(trim(COALESCE(NULLIF(trim(item ->> 'batch'), ''), '')))
+      AND live.location_id::text = item ->> 'locationId'
+  )
+)
+SELECT
+  (SELECT COALESCE(SUM(quantity), 0) FROM inventory_items) AS current_quantity,
+  (SELECT COALESCE(SUM(quantity), 0) FROM ranked WHERE rank > 1) AS table_duplicate_quantity,
+  (SELECT COALESCE(SUM(quantity), 0) FROM json_only) AS site_json_only_duplicate_quantity,
+  (SELECT COALESCE(SUM(quantity), 0) FROM inventory_items)
+    + (SELECT COALESCE(SUM(quantity), 0) FROM ranked WHERE rank > 1)
+    + (SELECT COALESCE(SUM(quantity), 0) FROM json_only) AS projected_quantity,
+  (SELECT COALESCE(SUM(quantity), 0) FROM ranked WHERE rank > 1) AS quantity_delta;
+
 -- Not defined in the reviewed schema:
 -- No standalone product/items catalog table; item references here point to inventory_items.
 -- No carton-count or units-per-carton column on inventory_items; cartons is a JSONB array.

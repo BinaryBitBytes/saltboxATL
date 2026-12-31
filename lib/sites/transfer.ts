@@ -1,6 +1,8 @@
 import { createId } from "@/backend/server/helperUtils";
 import { divisionOf } from "@/lib/divisions";
 import { applyInventoryMove } from "@/lib/inventory/move";
+import { syncCartonsToQuantity } from "@/lib/inventory/bin-container";
+import { allocateLicensePlate } from "@/lib/license-plate/assign";
 import type { InventorySystem, SiteTransfer } from "@/lib/inventory-schema";
 import { locationSiteId } from "@/lib/sites/database";
 import { ValidationError } from "@/lib/validation/errors";
@@ -54,6 +56,12 @@ export function orderSiteTransfer(
     input.now,
   );
   system.inventoryItems = moved.items;
+  for (const change of moved.changes) {
+    const line = system.inventoryItems.find((item) => item.id === change.inventoryItemId);
+    if (line) {
+      syncCartonsToQuantity(line, undefined, () => allocateLicensePlate(system, input.orderedBy).number);
+    }
+  }
 
   const transfer: SiteTransfer = {
     id: input.id ?? createId(),

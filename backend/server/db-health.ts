@@ -108,7 +108,9 @@ export async function checkDatabaseHealth(): Promise<HealthResult> {
         storage: "postgres",
         database: pending ? "connected" : "disconnected",
         ok: false,
-        error: pending ? message : SAFE_HEALTH_ERROR,
+        error: pending
+          ? "Database migrations are pending. Run npm run db:migrate."
+          : SAFE_HEALTH_ERROR,
       },
     };
   }

@@ -1,7 +1,13 @@
 import { connection } from "next/server";
 import { assertStorageConfigured, usesPostgres } from "@/backend/server/db";
 import { readFromPostgres, updatePostgres } from "@/backend/server/pg-store";
-import { STOCK_LOG_READ_LIMIT } from "@/lib/inventory/stock-log";
+import { STOCK_LOG_READ_LIMIT, setStockHistoryActorReader } from "@/lib/inventory/stock-log";
+import { actorUserId, currentActor } from "@/lib/inventory/actor";
+
+setStockHistoryActorReader(() => {
+  const actor = currentActor();
+  return { actorKind: actor.kind, actorUserId: actorUserId(actor) };
+});
 import { resolveViewerSite, type ViewerSite } from "@/backend/server/site-context";
 import {
   enqueueJsonWrite,
@@ -21,6 +27,11 @@ import { reconcilePersistedAllocations } from "@/lib/allocation/persist";
 import { ConflictError } from "@/backend/server/persist-errors";
 import { nowIso } from "@/backend/server/helperUtils";
 import { canAccessMultiSite } from "@/lib/sites/access";
+
+function seesUnscopedLog(viewer: ViewerSite): boolean {
+  if (!viewer.siteId) return true;
+  return viewer.role === "manager" || (viewer.role != null && canAccessMultiSite(viewer.role));
+}
 import {
   commitWorkingCopy,
   mergeSite,
@@ -68,12 +79,14 @@ async function readJsonScoped(viewer: ViewerSite): Promise<InventorySystem> {
   const divisionView = await readJsonDivision(viewer.division);
   const site = (divisionView.sites ?? []).find((entry) => entry.id === viewer.siteId);
   const view =
-    viewer.siteId && site ? scopeToSite(divisionView, viewer.siteId) : divisionView;
+    viewer.siteId && site
+      ? scopeToSite(divisionView, viewer.siteId, { includeUnscoped: seesUnscopedLog(viewer) })
+      : divisionView;
   view.users = filterUsersForViewer(view.users, viewer.role);
   return scopedLogView(view, {
     division: viewer.division,
     siteId: viewer.siteId,
-    includeUnscoped: !viewer.siteId,
+    includeUnscoped: seesUnscopedLog(viewer),
   });
 }
 
@@ -100,17 +113,19 @@ async function readScopedSystem(): Promise<InventorySystem> {
     const full = await readFromPostgres({
       division: viewer.division,
       siteId: viewer.siteId,
-      includeUnscoped: !viewer.siteId,
+      includeUnscoped: seesUnscopedLog(viewer),
     });
     reconcilePersistedAllocations(full, nowIso());
     const scoped = viewer.siteId
-      ? scopeToSite(scopeSystem(full, viewer.division), viewer.siteId)
+      ? scopeToSite(scopeSystem(full, viewer.division), viewer.siteId, {
+          includeUnscoped: seesUnscopedLog(viewer),
+        })
       : scopeSystem(full, viewer.division);
     scoped.users = filterUsersForViewer(scoped.users, viewer.role);
     return scopedLogView(scoped, {
       division: viewer.division,
       siteId: viewer.siteId,
-      includeUnscoped: !viewer.siteId,
+      includeUnscoped: seesUnscopedLog(viewer),
     });
   }
   return readJsonScoped(viewer);
@@ -154,12 +169,14 @@ export async function readFullLogSystem(): Promise<InventorySystem> {
     const full = await readFromPostgres({
       division: viewer.division,
       siteId: viewer.siteId,
-      includeUnscoped: !viewer.siteId,
+      includeUnscoped: seesUnscopedLog(viewer),
       transactionLimit: null,
     });
     reconcilePersistedAllocations(full, nowIso());
     const scoped = viewer.siteId
-      ? scopeToSite(scopeSystem(full, viewer.division), viewer.siteId)
+      ? scopeToSite(scopeSystem(full, viewer.division), viewer.siteId, {
+          includeUnscoped: seesUnscopedLog(viewer),
+        })
       : scopeSystem(full, viewer.division);
     scoped.users = filterUsersForViewer(scoped.users, viewer.role);
     return scoped;
@@ -167,7 +184,9 @@ export async function readFullLogSystem(): Promise<InventorySystem> {
   const divisionView = await readJsonDivision(viewer.division);
   const site = (divisionView.sites ?? []).find((entry) => entry.id === viewer.siteId);
   const view =
-    viewer.siteId && site ? scopeToSite(divisionView, viewer.siteId) : divisionView;
+    viewer.siteId && site
+      ? scopeToSite(divisionView, viewer.siteId, { includeUnscoped: seesUnscopedLog(viewer) })
+      : divisionView;
   view.users = filterUsersForViewer(view.users, viewer.role);
   return view;
 }
@@ -204,7 +223,7 @@ async function applyScoped<T>(
   reconcilePersistedAllocations(full, nowIso());
   const divisionScoped = scopeSystem(full, viewer.division);
   const siteScoped = viewer.siteId
-    ? scopeToSite(divisionScoped, viewer.siteId)
+    ? scopeToSite(divisionScoped, viewer.siteId, { includeUnscoped: true })
     : divisionScoped;
   const result = await mutator(siteScoped);
   if (!viewer.siteId) {
@@ -240,7 +259,7 @@ export async function updateSystem<T>(
     reconcilePersistedAllocations(divisionView, nowIso());
     const site = (divisionView.sites ?? []).find((entry) => entry.id === viewer.siteId);
     if (!site) throw new Error("No work site is available.");
-    const working = scopeToSite(divisionView, viewer.siteId);
+    const working = scopeToSite(divisionView, viewer.siteId, { includeUnscoped: true });
     const versions = new Map(
       working.inventoryItems.map((item) => [item.id, item.version ?? 1]),
     );

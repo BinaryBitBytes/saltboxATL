@@ -19,6 +19,7 @@ export type JsonQuarantineEntry = {
   ownerId: string;
   fieldName: string;
   original: unknown;
+  supersededAt?: string | null;
 };
 
 function quarantinePath(): string {
@@ -138,9 +139,8 @@ function recoveredValue(entry: JsonQuarantineEntry): unknown {
     case "receiving_orders.backorderLines":
       return parseBackorderLinesResult(entry.original).value ?? [];
     case "receiving_orders.status":
-      return receivingStatusOrDraft(String(entry.original));
     case "shipping_orders.status":
-      return shippingStatusOrDraft(String(entry.original));
+      return entry.original;
     case "shipping_orders.delivery":
       return parseDeliveryResult(entry.original).value ?? null;
     case "purchase_orders.lines":
@@ -184,11 +184,17 @@ export async function restoreJsonQuarantine(system: InventorySystem): Promise<In
       continue;
     }
     const field = entry.fieldName;
+    if (entry.supersededAt) {
+      kept.push(entry);
+      continue;
+    }
     if (sameJson(row[field], recoveredValue(entry))) {
       row[field] = entry.original;
       kept.push(entry);
+    } else {
+      kept.push({ ...entry, supersededAt: new Date().toISOString() });
     }
   }
-  if (kept.length !== entries.length) await writeJsonQuarantine(kept);
+  if (JSON.stringify(kept) !== JSON.stringify(entries)) await writeJsonQuarantine(kept);
   return next;
 }

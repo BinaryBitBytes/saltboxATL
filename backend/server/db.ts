@@ -28,6 +28,7 @@ export const MIGRATIONS = [
   { id: "022_data_integrity", file: "022_data_integrity.sql" },
   { id: "023_legacy_transaction_types", file: "023_legacy_transaction_types.sql" },
   { id: "024_actor_and_legacy_types", file: "024_actor_and_legacy_types.sql" },
+  { id: "025_preserve_originals", file: "025_preserve_originals.sql" },
 ] as const;
 
 /** Distinct from the inventory write lock so migrations and writers do not share a key. */
@@ -272,7 +273,15 @@ export async function ensureDatabase(
   const active = target ?? (usesPostgres() ? getPool() : undefined);
   if (!active) return;
   const shouldMigrate = options.migrate === true || autoMigrateEnabled();
-  if (!target && migrated && shouldMigrate) return;
+  if (!target && migrated && shouldMigrate) {
+    const client = await active.connect();
+    try {
+      await warnIfLogOwner(client);
+    } finally {
+      client.release();
+    }
+    return;
+  }
   const client = await active.connect();
   try {
     await client.query("BEGIN");
@@ -285,6 +294,7 @@ export async function ensureDatabase(
           `Pending migrations require npm run db:migrate: ${pending.join(", ")}`,
         );
       }
+      await warnIfLogOwner(client);
       if (!target) migrated = true;
       return;
     }
@@ -305,19 +315,44 @@ export async function ensureDatabase(
         "SELECT id FROM schema_migrations WHERE id = $1",
         [migration.id],
       );
-      if ((applied.rowCount ?? 0) > 0) continue;
+      if (applied.rows.length > 0) continue;
       await client.query(migrationSql(migration.file));
-      await client.query("INSERT INTO schema_migrations (id) VALUES ($1)", [
-        migration.id,
-      ]);
+      await client.query(
+        "INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
+        [migration.id],
+      );
     }
     await client.query("COMMIT");
+    await warnIfLogOwner(client);
     if (!target) migrated = true;
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
   } finally {
     client.release();
+  }
+}
+
+async function warnIfLogOwner(client: PoolClient): Promise<void> {
+  const result = await client.query<{ role: string; owner: string }>(
+    `SELECT current_user AS role, pg_get_userbyid(c.relowner) AS owner
+     FROM pg_class c
+     JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND c.relname = 'inventory_transactions'`,
+  );
+  const row = result.rows[0];
+  if (!row || row.role !== row.owner) return;
+  const message =
+    `Database role ${row.role} owns inventory_transactions and can disable the append-only triggers. ` +
+    "Connect the app as a non-owner role. See README.md.";
+  if (process.env.SALTBOX_REQUIRE_APP_DB_ROLE === "true") {
+    throw new Error(message);
+  }
+  if (
+    process.env.NODE_ENV === "production" ||
+    process.env.SALTBOX_REQUIRE_POSTGRES === "true"
+  ) {
+    console.warn(message);
   }
 }
 

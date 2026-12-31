@@ -36,7 +36,8 @@ async function quarantinedPayload(
 ): Promise<unknown | undefined> {
   const result = await client.query<{ payload: unknown }>(
     `SELECT payload FROM inventory_json_quarantine
-     WHERE owner_table = $1 AND owner_id = $2 AND field_name = $3`,
+     WHERE owner_table = $1 AND owner_id = $2 AND field_name = $3
+       AND superseded_at IS NULL`,
     [ownerTable, ownerId, fieldName],
   );
   return result.rows[0]?.payload;
@@ -49,7 +50,7 @@ function sameJson(left: unknown, right: unknown): boolean {
 const RECEIVING_STATUSES = new Set(["draft", "in-progress", "received", "completed", "cancelled"]);
 const SHIPPING_STATUSES = new Set(["draft", "picking", "packed", "shipped", "cancelled"]);
 
-/** Status CHECKs reject legacy labels, so saves write a valid status and leave the original in quarantine. */
+/** Keep a legacy status and flag it. Saves must not rewrite the stored label to draft. */
 async function statusForSave(
   client: PoolClient,
   ownerTable: string,
@@ -57,17 +58,19 @@ async function statusForSave(
   current: string,
   allowed: Set<string>,
 ): Promise<string> {
-  if (allowed.has(current)) return current;
-  const original = await quarantinedPayload(client, ownerTable, ownerId, "status");
-  if (original === undefined) {
-    await client.query(
-      `INSERT INTO inventory_json_quarantine (owner_table, owner_id, field_name, payload, error)
-       VALUES ($1, $2, 'status', $3::jsonb, $4)
-       ON CONFLICT (owner_table, owner_id, field_name) DO NOTHING`,
-      [ownerTable, ownerId, JSON.stringify(current), "Invalid order status"],
-    );
+  const review = !allowed.has(current);
+  if (review) {
+    const original = await quarantinedPayload(client, ownerTable, ownerId, "status");
+    if (original === undefined) {
+      await client.query(
+        `INSERT INTO inventory_json_quarantine (owner_table, owner_id, field_name, payload, error)
+         VALUES ($1, $2, 'status', $3::jsonb, $4)
+         ON CONFLICT (owner_table, owner_id, field_name) DO NOTHING`,
+        [ownerTable, ownerId, JSON.stringify(current), "Invalid order status"],
+      );
+    }
   }
-  return "draft";
+  return current;
 }
 
 const LIVE_JSON_COLUMNS: Record<string, string> = {
@@ -103,15 +106,18 @@ async function payloadForSave(
   fieldName: string,
   current: unknown,
   recovered: (original: unknown) => unknown,
+  invalid: (original: unknown) => boolean = (original) => !sameJson(recovered(original), original),
 ): Promise<unknown> {
   const live = await livePayload(client, ownerTable, ownerId, fieldName);
   const quarantined = await quarantinedPayload(client, ownerTable, ownerId, fieldName);
   const original = live !== undefined ? live : quarantined;
   if (original === undefined) return current;
-  if (sameJson(recovered(original), original)) {
+  if (!invalid(original)) {
     await client.query(
-      `DELETE FROM inventory_json_quarantine
-       WHERE owner_table = $1 AND owner_id = $2 AND field_name = $3`,
+      `UPDATE inventory_json_quarantine
+       SET superseded_at = now()
+       WHERE owner_table = $1 AND owner_id = $2 AND field_name = $3
+         AND superseded_at IS NULL`,
       [ownerTable, ownerId, fieldName],
     );
     return current;
@@ -122,14 +128,17 @@ async function payloadForSave(
        VALUES ($1, $2, $3, $4::jsonb, $5)
        ON CONFLICT (owner_table, owner_id, field_name) DO UPDATE SET
          payload = EXCLUDED.payload,
-         flagged_at = now()`,
+         flagged_at = now()
+       WHERE inventory_json_quarantine.payload IS DISTINCT FROM EXCLUDED.payload`,
       [ownerTable, ownerId, fieldName, JSON.stringify(original ?? null), "Invalid stored JSON"],
     );
     return original;
   }
   await client.query(
-    `DELETE FROM inventory_json_quarantine
-     WHERE owner_table = $1 AND owner_id = $2 AND field_name = $3`,
+    `UPDATE inventory_json_quarantine
+     SET superseded_at = now()
+     WHERE owner_table = $1 AND owner_id = $2 AND field_name = $3
+       AND superseded_at IS NULL`,
     [ownerTable, ownerId, fieldName],
   );
   return current;
@@ -162,7 +171,8 @@ export async function saveSystemDiff(
        ON CONFLICT (id) DO UPDATE SET
          name = EXCLUDED.name,
          description = EXCLUDED.description,
-         division = EXCLUDED.division`,
+         division = EXCLUDED.division
+       WHERE rooms.name IS DISTINCT FROM EXCLUDED.name OR rooms.description IS DISTINCT FROM EXCLUDED.description OR rooms.division IS DISTINCT FROM EXCLUDED.division`,
       [room.id, room.name, room.description ?? null, asDivision(room.division)],
     );
   }
@@ -177,7 +187,8 @@ export async function saveSystemDiff(
          state = EXCLUDED.state,
          city = EXCLUDED.city,
          name = EXCLUDED.name,
-         database_name = EXCLUDED.database_name`,
+         database_name = EXCLUDED.database_name
+       WHERE sites.division IS DISTINCT FROM EXCLUDED.division OR sites.codename IS DISTINCT FROM EXCLUDED.codename OR sites.state IS DISTINCT FROM EXCLUDED.state OR sites.city IS DISTINCT FROM EXCLUDED.city OR sites.name IS DISTINCT FROM EXCLUDED.name OR sites.database_name IS DISTINCT FROM EXCLUDED.database_name`,
       [
         site.id,
         asDivision(site.division),
@@ -198,7 +209,8 @@ export async function saveSystemDiff(
          division = EXCLUDED.division,
          site_id = EXCLUDED.site_id,
          number = EXCLUDED.number,
-         room_id = EXCLUDED.room_id`,
+         room_id = EXCLUDED.room_id
+       WHERE buildings.division IS DISTINCT FROM EXCLUDED.division OR buildings.site_id IS DISTINCT FROM EXCLUDED.site_id OR buildings.number IS DISTINCT FROM EXCLUDED.number OR buildings.room_id IS DISTINCT FROM EXCLUDED.room_id`,
       [building.id, asDivision(building.division), building.siteId, building.number, building.roomId],
     );
   }
@@ -218,7 +230,8 @@ export async function saveSystemDiff(
          project_id = EXCLUDED.project_id,
          po_number = EXCLUDED.po_number,
          inbound_velocity = EXCLUDED.inbound_velocity,
-         outbound_velocity = EXCLUDED.outbound_velocity`,
+         outbound_velocity = EXCLUDED.outbound_velocity
+       WHERE zones.division IS DISTINCT FROM EXCLUDED.division OR zones.building_id IS DISTINCT FROM EXCLUDED.building_id OR zones.letter IS DISTINCT FROM EXCLUDED.letter OR zones.item_type IS DISTINCT FROM EXCLUDED.item_type OR zones.cube_size IS DISTINCT FROM EXCLUDED.cube_size OR zones.project_id IS DISTINCT FROM EXCLUDED.project_id OR zones.po_number IS DISTINCT FROM EXCLUDED.po_number OR zones.inbound_velocity IS DISTINCT FROM EXCLUDED.inbound_velocity OR zones.outbound_velocity IS DISTINCT FROM EXCLUDED.outbound_velocity`,
       [
         zone.id,
         asDivision(zone.division),
@@ -238,7 +251,8 @@ export async function saveSystemDiff(
     await client.query(
       `INSERT INTO aisles (id, division, zone_id, number) VALUES ($1, $2, $3, $4)
        ON CONFLICT (id) DO UPDATE SET
-         division = EXCLUDED.division, zone_id = EXCLUDED.zone_id, number = EXCLUDED.number`,
+         division = EXCLUDED.division, zone_id = EXCLUDED.zone_id, number = EXCLUDED.number
+       WHERE aisles.division IS DISTINCT FROM EXCLUDED.division OR aisles.zone_id IS DISTINCT FROM EXCLUDED.zone_id OR aisles.number IS DISTINCT FROM EXCLUDED.number`,
       [aisle.id, asDivision(aisle.division), aisle.zoneId, aisle.number],
     );
   }
@@ -251,7 +265,8 @@ export async function saveSystemDiff(
          division = EXCLUDED.division,
          aisle_id = EXCLUDED.aisle_id,
          number = EXCLUDED.number,
-         cube_budget_cubic_inches = EXCLUDED.cube_budget_cubic_inches`,
+         cube_budget_cubic_inches = EXCLUDED.cube_budget_cubic_inches
+       WHERE bays.division IS DISTINCT FROM EXCLUDED.division OR bays.aisle_id IS DISTINCT FROM EXCLUDED.aisle_id OR bays.number IS DISTINCT FROM EXCLUDED.number OR bays.cube_budget_cubic_inches IS DISTINCT FROM EXCLUDED.cube_budget_cubic_inches`,
       [bay.id, asDivision(bay.division), bay.aisleId, bay.number, bay.cubeBudgetCubicInches],
     );
   }
@@ -264,7 +279,8 @@ export async function saveSystemDiff(
          division = EXCLUDED.division,
          site_id = EXCLUDED.site_id,
          code = EXCLUDED.code,
-         status = EXCLUDED.status`,
+         status = EXCLUDED.status
+       WHERE trailers.division IS DISTINCT FROM EXCLUDED.division OR trailers.site_id IS DISTINCT FROM EXCLUDED.site_id OR trailers.code IS DISTINCT FROM EXCLUDED.code OR trailers.status IS DISTINCT FROM EXCLUDED.status`,
       [trailer.id, asDivision(trailer.division), trailer.siteId, trailer.code, trailer.status],
     );
   }
@@ -288,7 +304,8 @@ export async function saveSystemDiff(
          height = EXCLUDED.height,
          position = EXCLUDED.position,
          side = EXCLUDED.side,
-         site_id = EXCLUDED.site_id`,
+         site_id = EXCLUDED.site_id
+       WHERE locations.code IS DISTINCT FROM EXCLUDED.code OR locations.room_id IS DISTINCT FROM EXCLUDED.room_id OR locations.description IS DISTINCT FROM EXCLUDED.description OR locations.is_active IS DISTINCT FROM EXCLUDED.is_active OR locations.storage_class IS DISTINCT FROM EXCLUDED.storage_class OR locations.cube_capacity_cubic_inches IS DISTINCT FROM EXCLUDED.cube_capacity_cubic_inches OR locations.division IS DISTINCT FROM EXCLUDED.division OR locations.bay_id IS DISTINCT FROM EXCLUDED.bay_id OR locations.slot_kind IS DISTINCT FROM EXCLUDED.slot_kind OR locations.height IS DISTINCT FROM EXCLUDED.height OR locations.position IS DISTINCT FROM EXCLUDED.position OR locations.side IS DISTINCT FROM EXCLUDED.side OR locations.site_id IS DISTINCT FROM EXCLUDED.site_id`,
       [
         location.id,
         location.code,
@@ -316,7 +333,8 @@ export async function saveSystemDiff(
          division = EXCLUDED.division,
          code = EXCLUDED.code,
          location_id = EXCLUDED.location_id,
-         trailer_id = EXCLUDED.trailer_id`,
+         trailer_id = EXCLUDED.trailer_id
+       WHERE license_plates.division IS DISTINCT FROM EXCLUDED.division OR license_plates.code IS DISTINCT FROM EXCLUDED.code OR license_plates.location_id IS DISTINCT FROM EXCLUDED.location_id OR license_plates.trailer_id IS DISTINCT FROM EXCLUDED.trailer_id`,
       [plate.id, asDivision(plate.division), plate.code, plate.locationId, plate.trailerId],
     );
   }
@@ -328,7 +346,8 @@ export async function saveSystemDiff(
        ON CONFLICT (id) DO UPDATE SET
          division = EXCLUDED.division,
          license_plate_id = EXCLUDED.license_plate_id,
-         code = EXCLUDED.code`,
+         code = EXCLUDED.code
+       WHERE containers.division IS DISTINCT FROM EXCLUDED.division OR containers.license_plate_id IS DISTINCT FROM EXCLUDED.license_plate_id OR containers.code IS DISTINCT FROM EXCLUDED.code`,
       [container.id, asDivision(container.division), container.licensePlateId, container.code],
     );
   }
@@ -353,7 +372,8 @@ export async function saveSystemDiff(
          division = EXCLUDED.division,
          site_id = EXCLUDED.site_id,
          allowed_site_ids = EXCLUDED.allowed_site_ids,
-         allowed_divisions = EXCLUDED.allowed_divisions`,
+         allowed_divisions = EXCLUDED.allowed_divisions
+       WHERE users.name IS DISTINCT FROM EXCLUDED.name OR users.username IS DISTINCT FROM EXCLUDED.username OR users.email IS DISTINCT FROM EXCLUDED.email OR users.password_hash IS DISTINCT FROM EXCLUDED.password_hash OR users.role IS DISTINCT FROM EXCLUDED.role OR users.is_active IS DISTINCT FROM EXCLUDED.is_active OR users.created_at IS DISTINCT FROM EXCLUDED.created_at OR users.updated_at IS DISTINCT FROM EXCLUDED.updated_at OR users.created_by IS DISTINCT FROM EXCLUDED.created_by OR users.division IS DISTINCT FROM EXCLUDED.division OR users.site_id IS DISTINCT FROM EXCLUDED.site_id OR users.allowed_site_ids IS DISTINCT FROM EXCLUDED.allowed_site_ids OR users.allowed_divisions IS DISTINCT FROM EXCLUDED.allowed_divisions`,
       [
         user.id,
         user.name,
@@ -408,16 +428,17 @@ export async function saveSystemDiff(
             "cartons",
             item.cartons ?? [],
             (original) => storedCartonsResult(original).value ?? [],
+            (original) => storedCartonsResult(original).invalid,
           )) ?? [],
         ), item.cubeForced === true, item.zoneId ?? null,
       ],
     );
     continue;
   }
-    if (item.version == null) {
+    const expected = item.version ?? currentVersion;
+    if (expected == null) {
       throw new ConflictError();
     }
-    const expected = item.version;
     const updated = await client.query(
       `UPDATE inventory_items SET
          sku = $2, upc = $3, batch = $4, location_id = $5, quantity = $6, description = $7,
@@ -455,6 +476,7 @@ export async function saveSystemDiff(
             "cartons",
             item.cartons ?? [],
             (original) => storedCartonsResult(original).value ?? [],
+            (original) => storedCartonsResult(original).invalid,
           )) ?? [],
         ), item.cubeForced === true, item.zoneId ?? null,
         expected,
@@ -472,7 +494,10 @@ export async function saveSystemDiff(
   }
 
   const knownSites = new Set(parsed.sites.map((site) => site.id));
+  const existingLog = await client.query<{ id: string }>("SELECT id FROM inventory_transactions");
+  const existingLogIds = new Set(existingLog.rows.map((row) => row.id));
   for (const txn of parsed.transactions) {
+    if (existingLogIds.has(txn.id)) continue;
     const actor = actorForInsert(txn);
     const siteId = txn.siteId && knownSites.has(txn.siteId) ? txn.siteId : null;
     await client.query(
@@ -509,7 +534,8 @@ export async function saveSystemDiff(
          document_kind = EXCLUDED.document_kind, original_name = EXCLUDED.original_name,
          mime_type = EXCLUDED.mime_type, size = EXCLUDED.size, caption = EXCLUDED.caption,
          created_at = EXCLUDED.created_at, created_by = EXCLUDED.created_by,
-         division = EXCLUDED.division`,
+         division = EXCLUDED.division
+       WHERE photos.owner_type IS DISTINCT FROM EXCLUDED.owner_type OR photos.owner_id IS DISTINCT FROM EXCLUDED.owner_id OR photos.document_kind IS DISTINCT FROM EXCLUDED.document_kind OR photos.original_name IS DISTINCT FROM EXCLUDED.original_name OR photos.mime_type IS DISTINCT FROM EXCLUDED.mime_type OR photos.size IS DISTINCT FROM EXCLUDED.size OR photos.caption IS DISTINCT FROM EXCLUDED.caption OR photos.created_at IS DISTINCT FROM EXCLUDED.created_at OR photos.created_by IS DISTINCT FROM EXCLUDED.created_by OR photos.division IS DISTINCT FROM EXCLUDED.division`,
       [
         photo.id, photo.ownerType, photo.ownerId, photo.documentKind, photo.originalName,
         photo.mimeType, photo.size, photo.caption ?? null, photo.createdAt, photo.createdBy ?? null,
@@ -535,7 +561,8 @@ export async function saveSystemDiff(
          expectation_notes = EXCLUDED.expectation_notes,
          expectation_status = EXCLUDED.expectation_status,
          expected_pallet_count = EXCLUDED.expected_pallet_count, lines = EXCLUDED.lines,
-         uploaded_by = EXCLUDED.uploaded_by, source = EXCLUDED.source, division = EXCLUDED.division`,
+         uploaded_by = EXCLUDED.uploaded_by, source = EXCLUDED.source, division = EXCLUDED.division
+       WHERE purchase_orders.purchase_order_number IS DISTINCT FROM EXCLUDED.purchase_order_number OR purchase_orders.generated_at IS DISTINCT FROM EXCLUDED.generated_at OR purchase_orders.created_at IS DISTINCT FROM EXCLUDED.created_at OR purchase_orders.job_id_number IS DISTINCT FROM EXCLUDED.job_id_number OR purchase_orders.project_id IS DISTINCT FROM EXCLUDED.project_id OR purchase_orders.vendor IS DISTINCT FROM EXCLUDED.vendor OR purchase_orders.carrier IS DISTINCT FROM EXCLUDED.carrier OR purchase_orders.expected_arrival_at IS DISTINCT FROM EXCLUDED.expected_arrival_at OR purchase_orders.buyer_name IS DISTINCT FROM EXCLUDED.buyer_name OR purchase_orders.expectation_notes IS DISTINCT FROM EXCLUDED.expectation_notes OR purchase_orders.expectation_status IS DISTINCT FROM EXCLUDED.expectation_status OR purchase_orders.expected_pallet_count IS DISTINCT FROM EXCLUDED.expected_pallet_count OR purchase_orders.lines IS DISTINCT FROM EXCLUDED.lines OR purchase_orders.uploaded_by IS DISTINCT FROM EXCLUDED.uploaded_by OR purchase_orders.source IS DISTINCT FROM EXCLUDED.source OR purchase_orders.division IS DISTINCT FROM EXCLUDED.division`,
       [
         order.id, order.purchaseOrderNumber.trim(), order.generatedAt, order.createdAt ?? null,
         order.jobIdNumber ?? null, order.projectId ?? null, order.vendor ?? null, order.carrier ?? null,
@@ -549,6 +576,7 @@ export async function saveSystemDiff(
             "lines",
             order.lines ?? [],
             (original) => parseBuyerLinesResult(original).value ?? [],
+            (original) => parseBuyerLinesResult(original).invalid,
           )) ?? [],
         ), order.uploadedBy ?? null, order.source ?? null,
         asDivision(order.division),
@@ -565,6 +593,7 @@ export async function saveSystemDiff(
         "pallets",
         order.pallets ?? [],
         (original) => parseStoredPalletsResult(original).value,
+        (original) => parseStoredPalletsResult(original).invalid,
       )) ?? [];
     const backorder =
       (await payloadForSave(
@@ -574,16 +603,18 @@ export async function saveSystemDiff(
         "backorder_lines",
         order.backorderLines ?? [],
         (original) => parseBackorderLinesResult(original).value ?? [],
+        (original) => parseBackorderLinesResult(original).invalid,
       )) ?? [];
     await client.query(
       `INSERT INTO receiving_orders (
          id, po_number, received_at, vendor, order_number, carrier_inbound,
          receiver_name, load_pallet_count, status, is_partialed, partialed_at,
          partialed_by, reopened_at, reopened_by, working_pallet_id, pallets,
-         notes, created_at, updated_at, created_by, division, intake, backorder_lines
+         notes, created_at, updated_at, created_by, division, intake, backorder_lines,
+         status_needs_review
        ) VALUES (
          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-         $17, $18, $19, $20, $21, $22, $23
+         $17, $18, $19, $20, $21, $22, $23, $24
        )
        ON CONFLICT (id) DO UPDATE SET
          po_number = EXCLUDED.po_number, received_at = EXCLUDED.received_at,
@@ -596,7 +627,9 @@ export async function saveSystemDiff(
          pallets = EXCLUDED.pallets, notes = EXCLUDED.notes, created_at = EXCLUDED.created_at,
          updated_at = EXCLUDED.updated_at, created_by = EXCLUDED.created_by,
          division = EXCLUDED.division, intake = EXCLUDED.intake,
-         backorder_lines = EXCLUDED.backorder_lines`,
+         backorder_lines = EXCLUDED.backorder_lines,
+         status_needs_review = EXCLUDED.status_needs_review
+       WHERE receiving_orders.po_number IS DISTINCT FROM EXCLUDED.po_number OR receiving_orders.received_at IS DISTINCT FROM EXCLUDED.received_at OR receiving_orders.vendor IS DISTINCT FROM EXCLUDED.vendor OR receiving_orders.order_number IS DISTINCT FROM EXCLUDED.order_number OR receiving_orders.carrier_inbound IS DISTINCT FROM EXCLUDED.carrier_inbound OR receiving_orders.receiver_name IS DISTINCT FROM EXCLUDED.receiver_name OR receiving_orders.load_pallet_count IS DISTINCT FROM EXCLUDED.load_pallet_count OR receiving_orders.status IS DISTINCT FROM EXCLUDED.status OR receiving_orders.is_partialed IS DISTINCT FROM EXCLUDED.is_partialed OR receiving_orders.partialed_at IS DISTINCT FROM EXCLUDED.partialed_at OR receiving_orders.partialed_by IS DISTINCT FROM EXCLUDED.partialed_by OR receiving_orders.reopened_at IS DISTINCT FROM EXCLUDED.reopened_at OR receiving_orders.reopened_by IS DISTINCT FROM EXCLUDED.reopened_by OR receiving_orders.working_pallet_id IS DISTINCT FROM EXCLUDED.working_pallet_id OR receiving_orders.pallets IS DISTINCT FROM EXCLUDED.pallets OR receiving_orders.notes IS DISTINCT FROM EXCLUDED.notes OR receiving_orders.created_at IS DISTINCT FROM EXCLUDED.created_at OR receiving_orders.updated_at IS DISTINCT FROM EXCLUDED.updated_at OR receiving_orders.created_by IS DISTINCT FROM EXCLUDED.created_by OR receiving_orders.division IS DISTINCT FROM EXCLUDED.division OR receiving_orders.intake IS DISTINCT FROM EXCLUDED.intake OR receiving_orders.backorder_lines IS DISTINCT FROM EXCLUDED.backorder_lines OR receiving_orders.status_needs_review IS DISTINCT FROM EXCLUDED.status_needs_review`,
       [
         order.id, order.poNumber.trim(), order.receivedAt, order.vendor, order.orderNumber,
         order.carrierInbound, order.receiverName, order.loadPalletCount,
@@ -606,6 +639,7 @@ export async function saveSystemDiff(
         JSON.stringify(pallets), order.notes ?? null, order.createdAt ?? null,
         order.updatedAt ?? null, order.createdBy ?? null, asDivision(order.division),
         order.intake ?? null, JSON.stringify(backorder),
+        !RECEIVING_STATUSES.has(order.status),
       ],
     );
   }
@@ -625,7 +659,8 @@ export async function saveSystemDiff(
          recognition_note = EXCLUDED.recognition_note, job_id_number = EXCLUDED.job_id_number,
          lines = EXCLUDED.lines, inbound_load_id = EXCLUDED.inbound_load_id,
          created_at = EXCLUDED.created_at, created_by = EXCLUDED.created_by,
-         division = EXCLUDED.division`,
+         division = EXCLUDED.division
+       WHERE purchase_documents.purchase_order_number IS DISTINCT FROM EXCLUDED.purchase_order_number OR purchase_documents.kind IS DISTINCT FROM EXCLUDED.kind OR purchase_documents.original_name IS DISTINCT FROM EXCLUDED.original_name OR purchase_documents.mime_type IS DISTINCT FROM EXCLUDED.mime_type OR purchase_documents.size IS DISTINCT FROM EXCLUDED.size OR purchase_documents.prices_redacted IS DISTINCT FROM EXCLUDED.prices_redacted OR purchase_documents.recognition_source IS DISTINCT FROM EXCLUDED.recognition_source OR purchase_documents.recognition_note IS DISTINCT FROM EXCLUDED.recognition_note OR purchase_documents.job_id_number IS DISTINCT FROM EXCLUDED.job_id_number OR purchase_documents.lines IS DISTINCT FROM EXCLUDED.lines OR purchase_documents.inbound_load_id IS DISTINCT FROM EXCLUDED.inbound_load_id OR purchase_documents.created_at IS DISTINCT FROM EXCLUDED.created_at OR purchase_documents.created_by IS DISTINCT FROM EXCLUDED.created_by OR purchase_documents.division IS DISTINCT FROM EXCLUDED.division`,
       [
         document.id, document.purchaseOrderNumber, document.kind, document.originalName,
         document.mimeType, document.size, document.pricesRedacted, document.recognitionSource,
@@ -638,6 +673,7 @@ export async function saveSystemDiff(
             "lines",
             document.lines ?? [],
             (original) => parseDocumentLinesResult(original).value ?? [],
+            (original) => parseDocumentLinesResult(original).invalid,
           )) ?? [],
         ), document.inboundLoadId ?? null, document.createdAt,
         document.createdBy ?? null, asDivision(document.division),
@@ -654,6 +690,7 @@ export async function saveSystemDiff(
         "pallets",
         order.pallets ?? [],
         (original) => parseStoredPalletsResult(original).value,
+        (original) => parseStoredPalletsResult(original).invalid,
       )) ?? [];
     const delivery = await payloadForSave(
       client,
@@ -662,6 +699,7 @@ export async function saveSystemDiff(
       "delivery",
       order.delivery ?? null,
       (original) => parseDeliveryResult(original).value ?? null,
+      (original) => parseDeliveryResult(original).invalid,
     );
     const status = await statusForSave(
       client,
@@ -674,8 +712,8 @@ export async function saveSystemDiff(
       `INSERT INTO shipping_orders (
          id, shipped_at, customer, shipment_number, carrier_outbound, shipper_name,
          load_pallet_count, waiting_on_items, items_in_jeopardy, status, pallets,
-         notes, delivery, created_at, updated_at, created_by, division
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+         notes, delivery, created_at, updated_at, created_by, division, status_needs_review
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
        ON CONFLICT (id) DO UPDATE SET
          shipped_at = EXCLUDED.shipped_at, customer = EXCLUDED.customer,
          shipment_number = EXCLUDED.shipment_number, carrier_outbound = EXCLUDED.carrier_outbound,
@@ -684,7 +722,8 @@ export async function saveSystemDiff(
          status = EXCLUDED.status, pallets = EXCLUDED.pallets, notes = EXCLUDED.notes,
          delivery = EXCLUDED.delivery, created_at = EXCLUDED.created_at,
          updated_at = EXCLUDED.updated_at, created_by = EXCLUDED.created_by,
-         division = EXCLUDED.division`,
+         division = EXCLUDED.division, status_needs_review = EXCLUDED.status_needs_review
+       WHERE shipping_orders.shipped_at IS DISTINCT FROM EXCLUDED.shipped_at OR shipping_orders.customer IS DISTINCT FROM EXCLUDED.customer OR shipping_orders.shipment_number IS DISTINCT FROM EXCLUDED.shipment_number OR shipping_orders.carrier_outbound IS DISTINCT FROM EXCLUDED.carrier_outbound OR shipping_orders.shipper_name IS DISTINCT FROM EXCLUDED.shipper_name OR shipping_orders.load_pallet_count IS DISTINCT FROM EXCLUDED.load_pallet_count OR shipping_orders.waiting_on_items IS DISTINCT FROM EXCLUDED.waiting_on_items OR shipping_orders.items_in_jeopardy IS DISTINCT FROM EXCLUDED.items_in_jeopardy OR shipping_orders.status IS DISTINCT FROM EXCLUDED.status OR shipping_orders.pallets IS DISTINCT FROM EXCLUDED.pallets OR shipping_orders.notes IS DISTINCT FROM EXCLUDED.notes OR shipping_orders.delivery IS DISTINCT FROM EXCLUDED.delivery OR shipping_orders.created_at IS DISTINCT FROM EXCLUDED.created_at OR shipping_orders.updated_at IS DISTINCT FROM EXCLUDED.updated_at OR shipping_orders.created_by IS DISTINCT FROM EXCLUDED.created_by OR shipping_orders.division IS DISTINCT FROM EXCLUDED.division OR shipping_orders.status_needs_review IS DISTINCT FROM EXCLUDED.status_needs_review`,
       [
         order.id, order.shippedAt, order.customer, order.shipmentNumber, order.carrierOutbound,
         order.shipperName, order.loadPalletCount, order.waitingOnItems,
@@ -695,6 +734,7 @@ export async function saveSystemDiff(
         delivery == null ? null : JSON.stringify(delivery),
         order.createdAt ?? null, order.updatedAt ?? null, order.createdBy ?? null,
         asDivision(order.division),
+        !SHIPPING_STATUSES.has(status ?? order.status),
       ],
     );
   }
@@ -711,7 +751,8 @@ export async function saveSystemDiff(
          submitted_at = EXCLUDED.submitted_at, lines = EXCLUDED.lines,
          print_batch = EXCLUDED.print_batch, pick_request = EXCLUDED.pick_request,
          created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at,
-         created_by = EXCLUDED.created_by, division = EXCLUDED.division`,
+         created_by = EXCLUDED.created_by, division = EXCLUDED.division
+       WHERE customer_orders.order_number IS DISTINCT FROM EXCLUDED.order_number OR customer_orders.customer IS DISTINCT FROM EXCLUDED.customer OR customer_orders.placed_by IS DISTINCT FROM EXCLUDED.placed_by OR customer_orders.notes IS DISTINCT FROM EXCLUDED.notes OR customer_orders.status IS DISTINCT FROM EXCLUDED.status OR customer_orders.submitted_at IS DISTINCT FROM EXCLUDED.submitted_at OR customer_orders.lines IS DISTINCT FROM EXCLUDED.lines OR customer_orders.print_batch IS DISTINCT FROM EXCLUDED.print_batch OR customer_orders.pick_request IS DISTINCT FROM EXCLUDED.pick_request OR customer_orders.created_at IS DISTINCT FROM EXCLUDED.created_at OR customer_orders.updated_at IS DISTINCT FROM EXCLUDED.updated_at OR customer_orders.created_by IS DISTINCT FROM EXCLUDED.created_by OR customer_orders.division IS DISTINCT FROM EXCLUDED.division`,
       [
         order.id, order.orderNumber, order.customer, order.placedBy, order.notes ?? null,
         order.status, order.submittedAt, JSON.stringify(order.lines), JSON.stringify(order.printBatch),
@@ -731,7 +772,8 @@ export async function saveSystemDiff(
          description = EXCLUDED.description, length_inches = EXCLUDED.length_inches,
          width_inches = EXCLUDED.width_inches, height_inches = EXCLUDED.height_inches,
          cubic_inches = EXCLUDED.cubic_inches, units_per_case = EXCLUDED.units_per_case,
-         cubed_at = EXCLUDED.cubed_at, cubed_by = EXCLUDED.cubed_by`,
+         cubed_at = EXCLUDED.cubed_at, cubed_by = EXCLUDED.cubed_by
+       WHERE item_cubes.description IS DISTINCT FROM EXCLUDED.description OR item_cubes.length_inches IS DISTINCT FROM EXCLUDED.length_inches OR item_cubes.width_inches IS DISTINCT FROM EXCLUDED.width_inches OR item_cubes.height_inches IS DISTINCT FROM EXCLUDED.height_inches OR item_cubes.cubic_inches IS DISTINCT FROM EXCLUDED.cubic_inches OR item_cubes.units_per_case IS DISTINCT FROM EXCLUDED.units_per_case OR item_cubes.cubed_at IS DISTINCT FROM EXCLUDED.cubed_at OR item_cubes.cubed_by IS DISTINCT FROM EXCLUDED.cubed_by`,
       [
         cube.sku, cube.description, cube.lengthInches, cube.widthInches, cube.heightInches,
         cube.cubicInches, cube.unitsPerCase, cube.cubedAt, cube.cubedBy ?? null,
@@ -760,7 +802,8 @@ export async function saveSystemDiff(
      ON CONFLICT (id) DO UPDATE SET
        next_ordinal = EXCLUDED.next_ordinal,
        active_users = EXCLUDED.active_users,
-       reservations = EXCLUDED.reservations`,
+       reservations = EXCLUDED.reservations
+       WHERE license_plate_ledger.next_ordinal IS DISTINCT FROM EXCLUDED.next_ordinal OR license_plate_ledger.active_users IS DISTINCT FROM EXCLUDED.active_users OR license_plate_ledger.reservations IS DISTINCT FROM EXCLUDED.reservations`,
     [
       ledgerRow.nextOrdinal,
       JSON.stringify(ledgerRow.activeUsers ?? []),
@@ -774,7 +817,8 @@ export async function saveSystemDiff(
       `INSERT INTO license_plate_registry (number, owner_kind, owner_id) VALUES ($1, $2, $3)
        ON CONFLICT (number) DO UPDATE SET
          owner_kind = EXCLUDED.owner_kind,
-         owner_id = EXCLUDED.owner_id`,
+         owner_id = EXCLUDED.owner_id
+       WHERE license_plate_registry.owner_kind IS DISTINCT FROM EXCLUDED.owner_kind OR license_plate_registry.owner_id IS DISTINCT FROM EXCLUDED.owner_id`,
       [row.number, row.ownerKind, row.ownerId],
     );
   }
@@ -799,7 +843,8 @@ export async function saveSystemDiff(
          source_site_id = EXCLUDED.source_site_id, source_location_id = EXCLUDED.source_location_id,
          destination_site_id = EXCLUDED.destination_site_id,
          destination_location_id = EXCLUDED.destination_location_id,
-         ordered_by = EXCLUDED.ordered_by, ordered_at = EXCLUDED.ordered_at, notes = EXCLUDED.notes`,
+         ordered_by = EXCLUDED.ordered_by, ordered_at = EXCLUDED.ordered_at, notes = EXCLUDED.notes
+       WHERE site_transfers.division IS DISTINCT FROM EXCLUDED.division OR site_transfers.status IS DISTINCT FROM EXCLUDED.status OR site_transfers.sku IS DISTINCT FROM EXCLUDED.sku OR site_transfers.batch IS DISTINCT FROM EXCLUDED.batch OR site_transfers.quantity IS DISTINCT FROM EXCLUDED.quantity OR site_transfers.source_site_id IS DISTINCT FROM EXCLUDED.source_site_id OR site_transfers.source_location_id IS DISTINCT FROM EXCLUDED.source_location_id OR site_transfers.destination_site_id IS DISTINCT FROM EXCLUDED.destination_site_id OR site_transfers.destination_location_id IS DISTINCT FROM EXCLUDED.destination_location_id OR site_transfers.ordered_by IS DISTINCT FROM EXCLUDED.ordered_by OR site_transfers.ordered_at IS DISTINCT FROM EXCLUDED.ordered_at OR site_transfers.notes IS DISTINCT FROM EXCLUDED.notes`,
       [
         transfer.id, asDivision(transfer.division), transfer.status, transfer.sku, transfer.batch,
         transfer.quantity, transfer.sourceSiteId, transfer.sourceLocationId,
@@ -823,7 +868,8 @@ export async function saveSystemDiff(
          destination_nomenclature = EXCLUDED.destination_nomenclature,
          loaded_by = EXCLUDED.loaded_by, loaded_at = EXCLUDED.loaded_at,
          received_by = EXCLUDED.received_by, received_at = EXCLUDED.received_at,
-         notes = EXCLUDED.notes, lines = EXCLUDED.lines`,
+         notes = EXCLUDED.notes, lines = EXCLUDED.lines
+       WHERE facility_transfers.division IS DISTINCT FROM EXCLUDED.division OR facility_transfers.status IS DISTINCT FROM EXCLUDED.status OR facility_transfers.trailer_code IS DISTINCT FROM EXCLUDED.trailer_code OR facility_transfers.source_site_id IS DISTINCT FROM EXCLUDED.source_site_id OR facility_transfers.destination_site_id IS DISTINCT FROM EXCLUDED.destination_site_id OR facility_transfers.source_nomenclature IS DISTINCT FROM EXCLUDED.source_nomenclature OR facility_transfers.destination_nomenclature IS DISTINCT FROM EXCLUDED.destination_nomenclature OR facility_transfers.loaded_by IS DISTINCT FROM EXCLUDED.loaded_by OR facility_transfers.loaded_at IS DISTINCT FROM EXCLUDED.loaded_at OR facility_transfers.received_by IS DISTINCT FROM EXCLUDED.received_by OR facility_transfers.received_at IS DISTINCT FROM EXCLUDED.received_at OR facility_transfers.notes IS DISTINCT FROM EXCLUDED.notes OR facility_transfers.lines IS DISTINCT FROM EXCLUDED.lines`,
       [
         transfer.id, asDivision(transfer.division), transfer.status, transfer.trailerCode,
         transfer.sourceSiteId, transfer.destinationSiteId, transfer.sourceNomenclature,
@@ -847,7 +893,8 @@ export async function saveSystemDiff(
          location_id = EXCLUDED.location_id, receiving_order_id = EXCLUDED.receiving_order_id,
          case_id = EXCLUDED.case_id, inventory_item_id = EXCLUDED.inventory_item_id,
          picks = EXCLUDED.picks, created_at = EXCLUDED.created_at, created_by = EXCLUDED.created_by,
-         released_at = EXCLUDED.released_at, completed_at = EXCLUDED.completed_at`,
+         released_at = EXCLUDED.released_at, completed_at = EXCLUDED.completed_at
+       WHERE inventory_allocations.division IS DISTINCT FROM EXCLUDED.division OR inventory_allocations.kind IS DISTINCT FROM EXCLUDED.kind OR inventory_allocations.status IS DISTINCT FROM EXCLUDED.status OR inventory_allocations.sku IS DISTINCT FROM EXCLUDED.sku OR inventory_allocations.batch IS DISTINCT FROM EXCLUDED.batch OR inventory_allocations.quantity IS DISTINCT FROM EXCLUDED.quantity OR inventory_allocations.location_id IS DISTINCT FROM EXCLUDED.location_id OR inventory_allocations.receiving_order_id IS DISTINCT FROM EXCLUDED.receiving_order_id OR inventory_allocations.case_id IS DISTINCT FROM EXCLUDED.case_id OR inventory_allocations.inventory_item_id IS DISTINCT FROM EXCLUDED.inventory_item_id OR inventory_allocations.picks IS DISTINCT FROM EXCLUDED.picks OR inventory_allocations.created_at IS DISTINCT FROM EXCLUDED.created_at OR inventory_allocations.created_by IS DISTINCT FROM EXCLUDED.created_by OR inventory_allocations.released_at IS DISTINCT FROM EXCLUDED.released_at OR inventory_allocations.completed_at IS DISTINCT FROM EXCLUDED.completed_at`,
       [
         allocation.id, asDivision(allocation.division), allocation.kind, allocation.status,
         allocation.sku, allocation.batch ?? null, allocation.quantity, allocation.locationId,
@@ -933,7 +980,8 @@ export async function saveSystemDiff(
        ON CONFLICT (database_name) DO UPDATE SET
          site_id = EXCLUDED.site_id,
          division = EXCLUDED.division,
-         payload = EXCLUDED.payload`,
+         payload = EXCLUDED.payload
+       WHERE site_databases.site_id IS DISTINCT FROM EXCLUDED.site_id OR site_databases.division IS DISTINCT FROM EXCLUDED.division OR site_databases.payload IS DISTINCT FROM EXCLUDED.payload`,
       [document.databaseName, document.siteId, document.division, JSON.stringify(document)],
     );
   }

@@ -64,6 +64,17 @@ type HistorySystem = {
   locations?: Array<{ id: string; siteId?: string | null }>;
 };
 
+let readHistoryActor:
+  | (() => { actorKind: "user" | "system"; actorUserId: string | null })
+  | undefined;
+
+/** Server startup binds the session actor. The stock-log module stays free of async_hooks. */
+export function setStockHistoryActorReader(
+  reader: () => { actorKind: "user" | "system"; actorUserId: string | null },
+): void {
+  readHistoryActor = reader;
+}
+
 export function pushStockHistory(
   system: HistorySystem,
   input: {
@@ -93,7 +104,15 @@ export function pushStockHistory(
   const location = input.locationId
     ? system.locations?.find((entry) => entry.id === input.locationId)
     : undefined;
-  const actorKind = input.actorKind ?? (input.actorUserId ? "user" : "system");
+  const sessionActor = readHistoryActor?.();
+  const actorKind =
+    input.actorKind ??
+    sessionActor?.actorKind ??
+    (input.actorUserId ? "user" : "system");
+  const actorUserId =
+    actorKind === "user"
+      ? input.actorUserId ?? sessionActor?.actorUserId ?? null
+      : null;
   const entry: InventoryTransaction = {
     id: createId(),
     division: input.division === "security" ? "security" : input.division ? "hyperscale" : undefined,
@@ -114,7 +133,7 @@ export function pushStockHistory(
     createdBy: input.createdBy,
     notes: input.notes,
     siteId: input.siteId ?? location?.siteId ?? null,
-    actorUserId: actorKind === "user" ? input.actorUserId ?? null : null,
+    actorUserId,
     actorKind,
   };
   if (!system.transactions) system.transactions = [];

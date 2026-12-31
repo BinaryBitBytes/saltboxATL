@@ -12,6 +12,7 @@ import {
   receivableInvoiceLines,
   stageExpectedReceivingOrder,
 } from "@/lib/documents/inbound-load";
+import { syncCartonsToQuantity } from "@/lib/inventory/bin-container";
 
 export function isUncheckedExpectedLoad(order: {
   intake?: string | null;
@@ -121,6 +122,10 @@ export type DeleteInboundEntryOptions = {
   now?: string;
   dockConfirmText?: string;
   nextId?: () => string;
+  /** Full-history count from SQL. Used when the in-memory log is a window. */
+  dockDeletesToday?: number;
+  /** Full putaway history for the dock reversal, from SQL. */
+  postedPutaway?: InventorySystem["transactions"];
 };
 
 const DOCK_DELETE_REFERENCE = "dock-freight-delete";
@@ -168,7 +173,8 @@ export function deleteInboundEntry(
       };
     }
     const now = options.now ?? new Date().toISOString();
-    if (dockFreightDeletesOnDay(system, now) >= INBOUND_DOCK_DELETE_DAILY_LIMIT) {
+    const deletesToday = options.dockDeletesToday ?? dockFreightDeletesOnDay(system, now);
+    if (deletesToday >= INBOUND_DOCK_DELETE_DAILY_LIMIT) {
       return {
         ok: false,
         error:
@@ -176,7 +182,7 @@ export function deleteInboundEntry(
       };
     }
     const nextId = options.nextId ?? (() => crypto.randomUUID());
-    reversedUnits = balanceDockInventory(system, existing, now, nextId);
+    reversedUnits = balanceDockInventory(system, existing, now, nextId, options.postedPutaway);
     system.receivingOrders = system.receivingOrders.filter(
       (order) => order.poNumber !== existing.purchaseOrderNumber,
     );
@@ -223,12 +229,13 @@ function balanceDockInventory(
   purchaseOrder: PurchaseOrder,
   now: string,
   nextId: () => string,
+  postedPutaway?: InventorySystem["transactions"],
 ): number {
   const orders = system.receivingOrders.filter(
     (order) => order.poNumber === purchaseOrder.purchaseOrderNumber,
   );
   const orderIds = new Set(orders.map((order) => order.id));
-  const posted = system.transactions.filter(
+  const posted = (postedPutaway ?? system.transactions).filter(
     (entry) =>
       entry.referenceType === "receiving-order" &&
       entry.referenceId != null &&
@@ -304,6 +311,18 @@ function balanceDockInventory(
     const quantityBefore = item.quantity;
     item.quantity -= remove;
     item.updatedAt = now;
+    syncCartonsToQuantity(item, undefined, () => {
+      const used = new Set(
+        system.inventoryItems.flatMap((entry) =>
+          (entry.cartons ?? []).map((carton) => carton.licensePlateNumber),
+        ),
+      );
+      for (let ordinal = 1; ordinal < 100000000; ordinal += 1) {
+        const plate = String(ordinal).padStart(8, "0");
+        if (!used.has(plate)) return plate;
+      }
+      return "99999999";
+    });
     reversed += remove;
     system.transactions.unshift({
       id: nextId(),

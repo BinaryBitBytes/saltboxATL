@@ -61,7 +61,7 @@ import { allocateLicensePlate } from "@/lib/license-plate/assign";
 import { actorUserId, currentActor } from "@/lib/inventory/actor";
 import { findCartonMismatches, syncCartonsToQuantity } from "@/lib/inventory/bin-container";
 import { normalizeBatch, normalizeSku } from "@/lib/inventory/normalize";
-import { CorruptStoreError } from "@/backend/server/persist-errors";
+import { ConflictError, CorruptStoreError } from "@/backend/server/persist-errors";
 import { createId, nowIso } from "@/backend/server/helperUtils";
 import { divisionOf } from "@/lib/divisions";
 import { primarySiteId } from "@/lib/sites/database";
@@ -1021,13 +1021,30 @@ export async function deleteInboundPurchaseOrderRecord(
   if (!parsed.success) {
     throw new ServiceError(parsed.error);
   }
-  return updateSystem((system) => {
+  return updateSystem(async (system) => {
+    const now = nowIso();
+    const { usesPostgres } = await import("@/backend/server/db");
+    let dockDeletesToday: number | undefined;
+    let postedPutaway: InventorySystem["transactions"] | undefined;
+    if (usesPostgres()) {
+      const { countDockFreightDeletes, loadDockPutawayRows } = await import(
+        "@/backend/server/pg-store"
+      );
+      dockDeletesToday = await countDockFreightDeletes(now.slice(0, 10));
+      const order = system.purchaseOrders.find((entry) => entry.id === parsed.data.id);
+      const orderIds = system.receivingOrders
+        .filter((entry) => entry.poNumber === order?.purchaseOrderNumber)
+        .map((entry) => entry.id);
+      postedPutaway = await loadDockPutawayRows(orderIds);
+    }
     const result = deleteInboundEntry(system, parsed.data.id, {
       actorRole: actor.role,
       actorId: actor.id,
-      now: nowIso(),
+      now,
       dockConfirmText: parsed.data.dockConfirmText,
       nextId: createId,
+      dockDeletesToday,
+      postedPutaway,
     });
     if (!result.ok) throw new ServiceError(result.error);
     return result.documentIds;
@@ -2209,6 +2226,15 @@ export async function importInventorySpreadsheet(input: {
         now,
       });
       items = result.items;
+      const synced = items.find(
+        (item) =>
+          item.sku.toLowerCase() === change.sku.toLowerCase() &&
+          (item.batch ?? "").toLowerCase() === (change.batch ?? "").toLowerCase() &&
+          item.locationId === change.locationId,
+      );
+      if (synced) {
+        syncCartonsToQuantity(synced, undefined, () => allocateLicensePlate(current, "import").number);
+      }
       if (change.licensePlateNumber) {
         items = items.map((item) =>
           item.sku.toLowerCase() === change.sku.toLowerCase() &&
@@ -2251,9 +2277,15 @@ export async function importInventorySpreadsheet(input: {
   });
 }
 
-export async function getTransactionRows(): Promise<InventoryTransactionRow[]> {
+export async function getTransactionRows(
+  page: { limit?: number; offset?: number } = {},
+): Promise<InventoryTransactionRow[]> {
   const system = await readFullLogSystem();
-  return enrichTransactions(system);
+  const rows = enrichTransactions(system);
+  const offset = Number.isFinite(page.offset) ? Math.max(0, Math.trunc(page.offset ?? 0)) : 0;
+  if (page.limit == null || !Number.isFinite(page.limit)) return rows.slice(offset);
+  const limit = Math.min(500, Math.max(1, Math.trunc(page.limit)));
+  return rows.slice(offset, offset + limit);
 }
 
 export async function getDamageReport(): Promise<DamageReport> {
@@ -2316,6 +2348,9 @@ export async function createAdjustmentRecord(
       );
       if (!target) {
         throw new ServiceError("Inventory line not found.", 404);
+      }
+      if (input.version != null && (target.version ?? 1) !== input.version) {
+        throw new ConflictError();
       }
     }
 

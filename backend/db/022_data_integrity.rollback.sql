@@ -3,9 +3,9 @@
 --
 -- Preferred rollback after a failed upgrade:
 -- 1. Stop the app.
--- 2. Drop and recreate the database, or restore onto an empty database.
--- 3. pg_restore the pre-migration dump.
--- `pg_restore --clean --if-exists` is not sufficient. The new foreign keys block
+-- 2. Drop and recreate the database, or create an empty database.
+-- 3. pg_restore the pre-migration dump into that empty database.
+-- Do not run pg_restore --clean --if-exists. The new foreign keys block
 -- drops of users and sites, and the new tables stay behind.
 --
 -- This script reverses additive objects. It does not rebuild merged duplicate
@@ -38,11 +38,9 @@ DROP INDEX IF EXISTS inventory_transactions_item_idx;
 DROP INDEX IF EXISTS inventory_transactions_type_idx;
 DROP INDEX IF EXISTS inventory_transactions_division_site_idx;
 
-DROP TABLE IF EXISTS inventory_transaction_balance_quarantine;
-DROP TABLE IF EXISTS inventory_carton_mismatch_flags;
-DROP TABLE IF EXISTS inventory_json_quarantine;
-DROP TABLE IF EXISTS inventory_duplicate_merge_log;
-DROP TABLE IF EXISTS inventory_items_duplicate_archive;
+-- Keep inventory_items_duplicate_archive, inventory_duplicate_merge_log,
+-- inventory_json_quarantine, inventory_transaction_balance_quarantine, and
+-- inventory_carton_mismatch_flags. The forward fix needs those rows.
 
 -- Columns version, site_id, actor_user_id, and actor_kind stay in place so a
 -- forward fix can re-apply 022 without rewriting history.

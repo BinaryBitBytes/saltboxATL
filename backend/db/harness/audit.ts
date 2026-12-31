@@ -98,7 +98,7 @@ export async function runIntegrityAudit(): Promise<AuditReport> {
     await pool.end();
   }
   const findings = results.reduce(
-    (sum, result) => sum + (result.id === "3c" ? 0 : result.rowCount),
+    (sum, result) => sum + (result.id === "3c" || result.id === "6h" ? 0 : result.rowCount),
     0,
   );
   return {

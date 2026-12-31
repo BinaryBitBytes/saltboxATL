@@ -40,6 +40,12 @@ yarn-error.log*
 /data/.session-secret
 /data/photos/
 /data/purchase-documents/
+/data/json-quarantine.json
+/data/.inventory.lock
+/data/.inventory.json.*.tmp
+/data/**/*.tmp
+/data/.commit-*.journal.json
+/data/**/.commit-*.journal.json
 
 # vercel
 .vercel

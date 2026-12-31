@@ -2,43 +2,31 @@
 -- Idempotent. Display SKU/batch/PO values are preserved. Duplicate stock lines merge only
 -- when UPC and description match after normalization; otherwise the migration fails.
 --
--- Existing log rows are updated only in this file, and only before the append-only
--- triggers are created: actor_kind is backfilled to system, site_id is copied from the
--- row's location, and inventory_item_id is repointed when an exact duplicate line is
--- merged. Unbalanced quantity_after values are copied to quarantine and then repaired
--- so the balance CHECK can be validated. Types and occurred_at are left unchanged.
+-- Existing log rows are not rewritten. New columns stay null on historical rows.
+-- Unbalanced quantity_after values are copied to quarantine and the balanced value
+-- is stored in quantity_after_corrected. A missing actor is stored in
+-- actor_kind_corrected. Types, quantities, actor columns, and occurred_at stay unchanged.
 
 ALTER TABLE inventory_items
   ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
 
+ALTER TABLE receiving_orders
+  ADD COLUMN IF NOT EXISTS status_needs_review BOOLEAN NOT NULL DEFAULT false;
+
+ALTER TABLE shipping_orders
+  ADD COLUMN IF NOT EXISTS status_needs_review BOOLEAN NOT NULL DEFAULT false;
+
 ALTER TABLE inventory_transactions
   ADD COLUMN IF NOT EXISTS site_id UUID,
   ADD COLUMN IF NOT EXISTS actor_user_id UUID,
-  ADD COLUMN IF NOT EXISTS actor_kind TEXT;
-
-UPDATE inventory_transactions
-SET actor_kind = 'system'
-WHERE actor_kind IS NULL;
+  ADD COLUMN IF NOT EXISTS actor_kind TEXT,
+  ADD COLUMN IF NOT EXISTS quantity_after_corrected INTEGER,
+  ADD COLUMN IF NOT EXISTS actor_kind_corrected TEXT,
+  ADD COLUMN IF NOT EXISTS actor_user_id_corrected UUID,
+  ADD COLUMN IF NOT EXISTS inventory_item_id_corrected UUID;
 
 ALTER TABLE inventory_transactions
   ALTER COLUMN actor_kind SET DEFAULT 'system';
-
-ALTER TABLE inventory_transactions
-  ALTER COLUMN actor_kind SET NOT NULL;
-
-UPDATE inventory_transactions AS txn
-SET site_id = loc.site_id
-FROM locations AS loc
-WHERE txn.site_id IS NULL
-  AND txn.location_id = loc.id
-  AND loc.site_id IS NOT NULL;
-
-UPDATE inventory_transactions AS txn
-SET site_id = loc.site_id
-FROM locations AS loc
-WHERE txn.site_id IS NULL
-  AND txn.destination_location_id = loc.id
-  AND loc.site_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS inventory_duplicate_merge_log (
   id UUID PRIMARY KEY,
@@ -79,8 +67,12 @@ CREATE TABLE IF NOT EXISTS inventory_json_quarantine (
   payload JSONB NOT NULL,
   error TEXT NOT NULL,
   flagged_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  superseded_at TIMESTAMPTZ,
   PRIMARY KEY (owner_table, owner_id, field_name)
 );
+
+ALTER TABLE inventory_json_quarantine
+  ADD COLUMN IF NOT EXISTS superseded_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS inventory_carton_mismatch_flags (
   inventory_item_id UUID PRIMARY KEY,
@@ -189,10 +181,20 @@ keepers AS (
 UPDATE inventory_items AS item
 SET
   quantity = keepers.merged_quantity,
+  cartons = COALESCE((
+    SELECT jsonb_agg(carton)
+    FROM inventory_items AS source
+    CROSS JOIN LATERAL jsonb_array_elements(
+      CASE WHEN jsonb_typeof(source.cartons) = 'array' THEN source.cartons ELSE '[]'::jsonb END
+    ) AS carton
+    WHERE source.division = item.division
+      AND lower(trim(source.sku)) = lower(trim(item.sku))
+      AND lower(trim(COALESCE(NULLIF(trim(source.batch), ''), ''))) = lower(trim(COALESCE(NULLIF(trim(item.batch), ''), '')))
+      AND source.location_id = item.location_id
+  ), item.cartons),
   version = item.version + 1
 FROM keepers
-WHERE item.id = keepers.id
-  AND keepers.merged_quantity <> item.quantity;
+WHERE item.id = keepers.id;
 
 UPDATE inventory_allocations AS allocation
 SET inventory_item_id = keeper.id
@@ -219,30 +221,8 @@ JOIN (
 WHERE allocation.inventory_item_id = extra.id
   AND extra.id <> keeper.id;
 
-UPDATE inventory_transactions AS txn
-SET inventory_item_id = keeper.id
-FROM inventory_items AS extra
-JOIN inventory_items AS keeper
-  ON keeper.division = extra.division
- AND lower(trim(keeper.sku)) = lower(trim(extra.sku))
- AND lower(trim(COALESCE(keeper.batch, ''))) = lower(trim(COALESCE(extra.batch, '')))
- AND keeper.location_id = extra.location_id
- AND keeper.id <> extra.id
-JOIN (
-  SELECT id
-  FROM (
-    SELECT
-      id,
-      ROW_NUMBER() OVER (
-        PARTITION BY division, lower(trim(sku)), lower(trim(COALESCE(NULLIF(trim(batch), ''), ''))), location_id
-        ORDER BY updated_at NULLS LAST, id
-      ) AS rank
-    FROM inventory_items
-  ) AS ranked
-  WHERE rank = 1
-) AS keeper_ids ON keeper_ids.id = keeper.id
-WHERE txn.inventory_item_id = extra.id
-  AND extra.id <> keeper.id;
+-- Historical inventory_item_id values stay on the log. The keeper mapping is
+-- recorded in inventory_duplicate_merge_log.
 
 INSERT INTO inventory_items_duplicate_archive
 SELECT item.*
@@ -354,8 +334,9 @@ SET payload = jsonb_set(
   ), '[]'::jsonb)
 );
 
--- Duplicates that exist only in site JSON must be merged or the next save hits
--- inventory_items_stock_key. Exact matches fold into the live keeper. Conflicts stop the migration.
+-- Site-JSON-only lines that match a live stock key are archived for review.
+-- The live quantity is left unchanged. A JSON-only line with no live match is
+-- inserted as its own row and logged.
 DO $$
 DECLARE
   conflict_report TEXT;
@@ -417,11 +398,6 @@ BEGIN
         json_row.item_json->>'id';
     END IF;
 
-    UPDATE inventory_items
-    SET quantity = quantity + COALESCE((json_row.item_json->>'quantity')::int, 0),
-        version = version + 1
-    WHERE id = keeper.id;
-
     INSERT INTO inventory_duplicate_merge_log (
       id, keeper_id, merged_id, division, sku, batch, location_id,
       keeper_quantity, merged_quantity, removed_row, notes
@@ -436,27 +412,66 @@ BEGIN
       keeper.quantity,
       COALESCE((json_row.item_json->>'quantity')::int, 0),
       json_row.item_json,
-      'Merged site JSON stock line that was missing from inventory_items.'
+      'Site JSON stock line matches a live key. Live quantity was not changed. Review before combining.'
     )
     ON CONFLICT DO NOTHING;
+  END LOOP;
 
-    UPDATE site_databases
-    SET payload = jsonb_set(
-      payload,
-      '{inventoryItems}',
-      COALESCE((
-        SELECT jsonb_agg(
-          CASE
-            WHEN item_json->>'id' = keeper.id::text
-              THEN jsonb_set(item_json, '{quantity}', to_jsonb((SELECT quantity FROM inventory_items WHERE id = keeper.id)))
-            ELSE item_json
-          END
-        )
-        FROM jsonb_array_elements(COALESCE(payload->'inventoryItems', '[]'::jsonb)) AS item_json
-        WHERE item_json->>'id' <> json_row.item_json->>'id'
-      ), '[]'::jsonb)
+  FOR json_row IN
+    SELECT site.database_name, site.division, item_json
+    FROM site_databases AS site
+    CROSS JOIN jsonb_array_elements(COALESCE(site.payload->'inventoryItems', '[]'::jsonb)) AS item_json
+    WHERE NOT EXISTS (
+      SELECT 1 FROM inventory_items AS stored WHERE stored.id::text = item_json->>'id'
     )
-    WHERE database_name = json_row.database_name;
+      AND NOT EXISTS (
+        SELECT 1
+        FROM inventory_items AS live
+        WHERE live.division = COALESCE(item_json->>'division', site.division)
+          AND lower(trim(live.sku)) = lower(trim(item_json->>'sku'))
+          AND lower(trim(COALESCE(NULLIF(trim(live.batch), ''), ''))) = lower(trim(COALESCE(NULLIF(trim(item_json->>'batch'), ''), '')))
+          AND live.location_id::text = item_json->>'locationId'
+      )
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM locations WHERE id::text = json_row.item_json->>'locationId'
+    ) THEN
+      RAISE EXCEPTION
+        '022_data_integrity: site JSON stock line % has no location to insert.',
+        json_row.item_json->>'id';
+    END IF;
+
+    INSERT INTO inventory_items (
+      id, sku, upc, batch, location_id, quantity, description, division
+    ) VALUES (
+      (json_row.item_json->>'id')::uuid,
+      json_row.item_json->>'sku',
+      json_row.item_json->>'upc',
+      NULLIF(json_row.item_json->>'batch', ''),
+      (json_row.item_json->>'locationId')::uuid,
+      COALESCE((json_row.item_json->>'quantity')::int, 0),
+      COALESCE(json_row.item_json->>'description', ''),
+      COALESCE(json_row.item_json->>'division', json_row.division)
+    )
+    ON CONFLICT (id) DO NOTHING;
+
+    INSERT INTO inventory_duplicate_merge_log (
+      id, keeper_id, merged_id, division, sku, batch, location_id,
+      keeper_quantity, merged_quantity, removed_row, notes
+    ) VALUES (
+      gen_random_uuid(),
+      (json_row.item_json->>'id')::uuid,
+      (json_row.item_json->>'id')::uuid,
+      COALESCE(json_row.item_json->>'division', json_row.division),
+      json_row.item_json->>'sku',
+      NULLIF(json_row.item_json->>'batch', ''),
+      (json_row.item_json->>'locationId')::uuid,
+      0,
+      COALESCE((json_row.item_json->>'quantity')::int, 0),
+      json_row.item_json,
+      'Inserted site JSON stock line that had no live match.'
+    )
+    ON CONFLICT DO NOTHING;
   END LOOP;
 END $$;
 
@@ -496,6 +511,9 @@ BEGIN
       );
   END IF;
 END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS locations_division_code_key
+  ON locations (division, lower(trim(code)));
 
 CREATE UNIQUE INDEX IF NOT EXISTS purchase_orders_division_po_key
   ON purchase_orders (division, lower(trim(purchase_order_number)));
@@ -558,7 +576,10 @@ BEGIN
   ) THEN
     ALTER TABLE receiving_orders
       ADD CONSTRAINT receiving_orders_status_check
-      CHECK (status IN ('draft', 'in-progress', 'received', 'completed', 'cancelled'))
+      CHECK (
+        status IN ('draft', 'in-progress', 'received', 'completed', 'cancelled')
+        OR status_needs_review
+      )
       NOT VALID;
   END IF;
 
@@ -567,7 +588,10 @@ BEGIN
   ) THEN
     ALTER TABLE shipping_orders
       ADD CONSTRAINT shipping_orders_status_check
-      CHECK (status IN ('draft', 'picking', 'packed', 'shipped', 'cancelled'))
+      CHECK (
+        status IN ('draft', 'picking', 'packed', 'shipped', 'cancelled')
+        OR status_needs_review
+      )
       NOT VALID;
   END IF;
 
@@ -576,7 +600,7 @@ BEGIN
   ) THEN
     ALTER TABLE inventory_transactions
       ADD CONSTRAINT inventory_transactions_actor_kind_check
-      CHECK (actor_kind IN ('user', 'system'))
+      CHECK (actor_kind IS NULL OR actor_kind IN ('user', 'system'))
       NOT VALID;
   END IF;
 
@@ -589,6 +613,7 @@ BEGIN
         quantity_before IS NULL
         OR quantity_after IS NULL
         OR quantity_after = quantity_before + quantity_delta
+        OR quantity_after_corrected IS NOT NULL
       ) NOT VALID;
   END IF;
 
@@ -598,7 +623,8 @@ BEGIN
     ALTER TABLE inventory_transactions
       ADD CONSTRAINT inventory_transactions_actor_pair_check
       CHECK (
-        (actor_kind = 'user' AND actor_user_id IS NOT NULL)
+        actor_kind IS NULL
+        OR (actor_kind = 'user' AND actor_user_id IS NOT NULL)
         OR (actor_kind = 'system' AND actor_user_id IS NULL)
       ) NOT VALID;
   END IF;
@@ -623,10 +649,17 @@ WHERE quantity_before IS NOT NULL
 ON CONFLICT (transaction_id) DO NOTHING;
 
 UPDATE inventory_transactions
-SET quantity_after = quantity_before + quantity_delta
+SET quantity_after_corrected = quantity_before + quantity_delta
 WHERE quantity_before IS NOT NULL
   AND quantity_after IS NOT NULL
-  AND quantity_after <> quantity_before + quantity_delta;
+  AND quantity_after <> quantity_before + quantity_delta
+  AND quantity_after_corrected IS NULL;
+
+UPDATE inventory_transactions
+SET actor_kind_corrected = 'system',
+    actor_user_id_corrected = NULL
+WHERE actor_kind IS NULL
+  AND actor_kind_corrected IS NULL;
 
 INSERT INTO inventory_json_quarantine (owner_table, owner_id, field_name, payload, error)
 SELECT 'receiving_orders', id, 'status', to_jsonb(status), 'Invalid receiving status'
@@ -634,8 +667,11 @@ FROM receiving_orders
 WHERE status NOT IN ('draft', 'in-progress', 'received', 'completed', 'cancelled')
 ON CONFLICT (owner_table, owner_id, field_name) DO NOTHING;
 
+ALTER TABLE receiving_orders
+  ADD COLUMN IF NOT EXISTS status_needs_review BOOLEAN NOT NULL DEFAULT false;
+
 UPDATE receiving_orders
-SET status = 'draft'
+SET status_needs_review = true
 WHERE status NOT IN ('draft', 'in-progress', 'received', 'completed', 'cancelled');
 
 INSERT INTO inventory_json_quarantine (owner_table, owner_id, field_name, payload, error)
@@ -644,8 +680,11 @@ FROM shipping_orders
 WHERE status NOT IN ('draft', 'picking', 'packed', 'shipped', 'cancelled')
 ON CONFLICT (owner_table, owner_id, field_name) DO NOTHING;
 
+ALTER TABLE shipping_orders
+  ADD COLUMN IF NOT EXISTS status_needs_review BOOLEAN NOT NULL DEFAULT false;
+
 UPDATE shipping_orders
-SET status = 'draft'
+SET status_needs_review = true
 WHERE status NOT IN ('draft', 'picking', 'packed', 'shipped', 'cancelled');
 
 ALTER TABLE inventory_transactions VALIDATE CONSTRAINT inventory_transactions_type_check;

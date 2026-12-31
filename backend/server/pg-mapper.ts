@@ -56,15 +56,17 @@ const RECEIVING_STATUSES = new Set(["draft", "in-progress", "received", "complet
 const SHIPPING_STATUSES = new Set(["draft", "picking", "packed", "shipped", "cancelled"]);
 
 export function receivingStatusOrDraft(status: string): ReceivingOrder["status"] {
-  if (RECEIVING_STATUSES.has(status)) return status as ReceivingOrder["status"];
-  console.error("Flagged invalid receiving status.", { status });
-  return "draft";
+  if (!RECEIVING_STATUSES.has(status)) {
+    console.error("Flagged invalid receiving status for review.", { status });
+  }
+  return status;
 }
 
 export function shippingStatusOrDraft(status: string): ShippingOrder["status"] {
-  if (SHIPPING_STATUSES.has(status)) return status as ShippingOrder["status"];
-  console.error("Flagged invalid shipping status.", { status });
-  return "draft";
+  if (!SHIPPING_STATUSES.has(status)) {
+    console.error("Flagged invalid shipping status for review.", { status });
+  }
+  return status;
 }
 
 export type StoredJsonParse<T> = {
@@ -76,6 +78,7 @@ export type StoredJsonParse<T> = {
 function recoverLegacyPallet(entry: unknown): unknown {
   if (!entry || typeof entry !== "object") return entry;
   const row = entry as Record<string, unknown>;
+  if (row.cases != null && !Array.isArray(row.cases)) return row;
   const cases = Array.isArray(row.cases)
     ? row.cases.map((item) => {
         if (!item || typeof item !== "object") return item;
@@ -86,7 +89,9 @@ function recoverLegacyPallet(entry: unknown): unknown {
           color: caseRow.color === undefined ? null : caseRow.color,
         };
       })
-    : [];
+    : row.cases === undefined
+      ? []
+      : row.cases;
   return {
     ...row,
     trackingNumber: row.trackingNumber ?? "",
@@ -95,15 +100,16 @@ function recoverLegacyPallet(entry: unknown): unknown {
 }
 
 export function parseStoredPalletsResult(raw: unknown): StoredJsonParse<Pallet[]> {
-  const parsed = PalletSchema.array().safeParse(raw ?? []);
-  if (parsed.success) return { value: parsed.data, invalid: false };
-  if (!Array.isArray(raw)) {
+  if (raw === undefined) return { value: [], invalid: false };
+  if (raw === null || !Array.isArray(raw)) {
     return {
       value: [],
-      invalid: raw != null,
+      invalid: true,
       error: "Stored pallets are not an array.",
     };
   }
+  const parsed = PalletSchema.array().safeParse(raw);
+  if (parsed.success) return { value: parsed.data, invalid: false };
   const recovered = raw.map((entry) => recoverLegacyPallet(entry));
   const recoveredParsed = PalletSchema.array().safeParse(recovered);
   if (recoveredParsed.success) return { value: recoveredParsed.data, invalid: false };
@@ -124,7 +130,15 @@ export function parseStoredPalletsResult(raw: unknown): StoredJsonParse<Pallet[]
 export function parseBackorderLinesResult(
   raw: unknown,
 ): StoredJsonParse<ReceivingOrder["backorderLines"]> {
-  const parsed = BackorderLineSchema.array().safeParse(raw ?? []);
+  if (raw === undefined) return { value: [], invalid: false };
+  if (raw === null || !Array.isArray(raw)) {
+    return {
+      value: [],
+      invalid: true,
+      error: "Stored backorder lines are not an array.",
+    };
+  }
+  const parsed = BackorderLineSchema.array().safeParse(raw);
   if (parsed.success) return { value: parsed.data, invalid: false };
   return {
     value: [],
@@ -353,13 +367,7 @@ export function storedCartonsResult(value: unknown): StoredJsonParse<InventoryIt
   if (!Array.isArray(parsed)) {
     return { value: undefined, invalid: true, error: "Stored cartons are not an array." };
   }
-  if (parsed.length > 500) {
-    return {
-      value: undefined,
-      invalid: true,
-      error: "Stored cartons exceed 500 entries.",
-    };
-  }
+  const overCap = parsed.length > 500;
   const cartons: NonNullable<InventoryItem["cartons"]> = [];
   let invalid = false;
   for (const entry of parsed) {
@@ -382,8 +390,12 @@ export function storedCartonsResult(value: unknown): StoredJsonParse<InventoryIt
   }
   return {
     value: cartons.length > 0 ? cartons : undefined,
-    invalid,
-    error: invalid ? "One or more stored cartons failed validation." : undefined,
+    invalid: invalid || overCap,
+    error: overCap
+      ? "Stored cartons exceed 500 entries."
+      : invalid
+        ? "One or more stored cartons failed validation."
+        : undefined,
   };
 }
 

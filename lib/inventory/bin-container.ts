@@ -255,7 +255,13 @@ export function syncCartonsToQuantity(
     null,
     takePlate,
   );
-  const next = appendCartons(current, extra);
+  const room = Math.max(0, 500 - current.length);
+  const accepted = extra.slice(0, room);
+  const overflow = extra.slice(room).reduce((sum, carton) => sum + carton.quantity, 0);
+  const next = appendCartons(current, accepted);
+  if (overflow > 0 && next.length > 0) {
+    next[next.length - 1]!.quantity += overflow;
+  }
   item.cartons = next;
   item.licensePlateNumber = item.licensePlateNumber ?? next[0]?.licensePlateNumber ?? null;
   return next;
@@ -267,7 +273,13 @@ export function appendCartons(
 ): StockCarton[] {
   const next = (existing ?? []).map((carton) => ({ ...carton }));
   for (const carton of incoming) {
-    if (next.some((entry) => entry.licensePlateNumber === carton.licensePlateNumber)) continue;
+    const existingCarton = next.find(
+      (entry) => entry.licensePlateNumber === carton.licensePlateNumber,
+    );
+    if (existingCarton) {
+      existingCarton.quantity += carton.quantity;
+      continue;
+    }
     next.push({ ...carton });
   }
   return next;

@@ -1,5 +1,28 @@
-import { open, readFile, rename, unlink } from "node:fs/promises";
+import { open, readdir, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
+
+type JournalEntry = { path: string; backup: string | null };
+
+/** Restore originals from an unfinished multi-file commit, then remove the journal. */
+export async function replayCommitJournals(directory: string): Promise<void> {
+  let names: string[] = [];
+  try {
+    names = await readdir(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  for (const name of names) {
+    if (!name.startsWith(".commit-") || !name.endsWith(".journal.json")) continue;
+    const journalPath = path.join(directory, name);
+    const entries = JSON.parse(await readFile(journalPath, "utf8")) as JournalEntry[];
+    for (const entry of entries) {
+      if (entry.backup != null) await writeFileAtomic(entry.path, entry.backup);
+      else await unlink(entry.path).catch(() => undefined);
+    }
+    await unlink(journalPath).catch(() => undefined);
+  }
+}
 
 /** Write a file by creating a sibling temp file, fsyncing, then renaming over the target. */
 export async function writeFileAtomic(targetPath: string, contents: string): Promise<void> {

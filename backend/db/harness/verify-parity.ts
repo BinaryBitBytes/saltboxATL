@@ -101,7 +101,7 @@ function stampDivision(value: unknown): unknown {
   return value;
 }
 
-const PARITY_IGNORED_KEYS = new Set<string>();
+const PARITY_IGNORED_KEYS = new Set<string>(["storeVersion"]);
 
 function normalizeValue(value: unknown): unknown {
   if (value === undefined) return undefined;

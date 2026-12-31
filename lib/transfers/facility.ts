@@ -18,6 +18,7 @@ import { formatTrailerCode, parseTrailerCode } from "@/lib/locations/nomenclatur
 import { openLocationHold, pickAllocatedQuantity, reservedSlotMessage } from "@/lib/allocation/workflow";
 import { reservedQuantity } from "@/lib/orders/availability";
 import { locationSiteId } from "@/lib/sites/database";
+import { syncCartonsToQuantity } from "@/lib/inventory/bin-container";
 import { routeTransferQuantity, type TransferRouteSlot } from "@/lib/transfers/route";
 import {
   lineOpenQuantity,
@@ -448,7 +449,10 @@ export function receiveFacilityTransfer(
       const stored = system.inventoryItems.find(
         (item) => item.id === added.change.inventoryItemId,
       );
-      if (stored) stampPlate(stored, plate, division);
+      if (stored) {
+        stampPlate(stored, plate, division);
+        syncCartonsToQuantity(stored, undefined, () => allocateLicensePlate(system, input.receivedBy).number);
+      }
       plan.line.routes = [
         ...plan.line.routes,
         {

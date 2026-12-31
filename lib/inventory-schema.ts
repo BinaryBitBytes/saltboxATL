@@ -223,12 +223,15 @@ export const PutawayLocationInputSchema = z.object({
 });
 export type PutawayLocationInput = z.infer<typeof PutawayLocationInputSchema>;
 
-export const ReceivingOrderStatusSchema = z.enum([
-  "draft",
-  "in-progress",
-  "received",
-  "completed",
-  "cancelled",
+export const ReceivingOrderStatusSchema = z.union([
+  z.enum([
+    "draft",
+    "in-progress",
+    "received",
+    "completed",
+    "cancelled",
+  ]),
+  z.string().trim().min(1).max(64),
 ]);
 export type ReceivingOrderStatus = z.infer<typeof ReceivingOrderStatusSchema>;
 
@@ -513,12 +516,15 @@ export const ReopenReceivingInputSchema = z
   .strict();
 export type ReopenReceivingInput = z.infer<typeof ReopenReceivingInputSchema>;
 
-export const ShippingOrderStatusSchema = z.enum([
-  "draft",
-  "picking",
-  "packed",
-  "shipped",
-  "cancelled",
+export const ShippingOrderStatusSchema = z.union([
+  z.enum([
+    "draft",
+    "picking",
+    "packed",
+    "shipped",
+    "cancelled",
+  ]),
+  z.string().trim().min(1).max(64),
 ]);
 export type ShippingOrderStatus = z.infer<typeof ShippingOrderStatusSchema>;
 
@@ -646,7 +652,6 @@ export const InventoryItemSchema = z.object({
         quantity: z.number().int().positive(),
       }),
     )
-    .max(500)
     .optional(),
   containerId: UuidSchema.nullable().optional(),
   quantity: NonNegativeCountSchema,
@@ -811,6 +816,7 @@ export const CreateAdjustmentInputSchema = z.object({
   moveDamagedToLocationId: UuidSchema.optional(),
   confirmLargeInput: z.boolean().optional().default(false),
   confirmationQuantity: z.coerce.number().int().optional(),
+  version: z.coerce.number().int().positive().optional(),
 });
 export type CreateAdjustmentInput = z.infer<typeof CreateAdjustmentInputSchema>;
 

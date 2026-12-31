@@ -1,7 +1,7 @@
 "use client";
 
 import { T } from "@/frontend/client/language";
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { useActionState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
@@ -50,7 +50,6 @@ export function InventorySpreadsheetCard({
   const result = state?.ok ? state.data : null;
   const error = state && !state.ok ? state.error : null;
   const sourceText = state?.ok ? state.data.sourceText : state?.sourceText;
-  const [fileEpoch, setFileEpoch] = useState(0);
   const confirmationTotal = Math.abs(result?.unitsDelta ?? 0);
 
   useEffect(() => {
@@ -86,13 +85,12 @@ export function InventorySpreadsheetCard({
           <form
             action={formAction}
             className="grid gap-3 border-t border-border pt-3"
-            onSubmit={() => setFileEpoch((epoch) => epoch + 1)}
           >
             <p className="text-xs text-muted-foreground"><T>Save workbooks as CSV UTF-8, or paste rows copied from Excel. Format SKU, UPC, and Location as text so leading zeros are kept.</T></p>
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="CSV file" htmlFor="inventory-spreadsheet">
                 <input
-                  key={fileEpoch}
+                  key={result?.importId ?? "spreadsheet-file"}
                   id="inventory-spreadsheet"
                   name="file"
                   type="file"
