@@ -17,6 +17,29 @@ import type { CaseItem, InventoryAllocation, InventorySystem, ReceivingOrder } f
  * per-site log cap must not drop another site's rows when this runs on a
  * combined division copy that is about to be saved.
  */
+const orphanReview = new WeakSet<object>();
+
+/** Mark orphan holds for review. Does not release them or write the stock log. */
+export function flagOrphanAllocations(system: InventorySystem): boolean {
+  const items = new Set((system.inventoryItems ?? []).map((item) => item.id));
+  let changed = false;
+  for (const allocation of system.allocations ?? []) {
+    if (allocation.status !== "open") continue;
+    const missingItem =
+      allocation.kind === "pick" &&
+      (!allocation.inventoryItemId || !items.has(allocation.inventoryItemId));
+    if (missingItem && !orphanReview.has(allocation)) {
+      orphanReview.add(allocation);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+export function allocationNeedsReview(allocation: object): boolean {
+  return orphanReview.has(allocation);
+}
+
 export function reconcilePersistedAllocations(system: InventorySystem, now: string): boolean {
   const allocations = system.allocations ?? [];
   if (allocations.length === 0) return false;

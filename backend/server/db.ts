@@ -29,6 +29,7 @@ export const MIGRATIONS = [
   { id: "023_legacy_transaction_types", file: "023_legacy_transaction_types.sql" },
   { id: "024_actor_and_legacy_types", file: "024_actor_and_legacy_types.sql" },
   { id: "025_preserve_originals", file: "025_preserve_originals.sql" },
+  { id: "026_site_scope_and_indexes", file: "026_site_scope_and_indexes.sql" },
 ] as const;
 
 /** Distinct from the inventory write lock so migrations and writers do not share a key. */
@@ -334,14 +335,17 @@ export async function ensureDatabase(
 }
 
 async function warnIfLogOwner(client: PoolClient): Promise<void> {
-  const result = await client.query<{ role: string; owner: string }>(
-    `SELECT current_user AS role, pg_get_userbyid(c.relowner) AS owner
+  const result = await client.query<{ role: string; owner: string; elevated: boolean }>(
+    `SELECT current_user AS role,
+            pg_get_userbyid(c.relowner) AS owner,
+            (r.rolsuper OR pg_has_role(current_user, c.relowner, 'USAGE')) AS elevated
      FROM pg_class c
      JOIN pg_namespace n ON n.oid = c.relnamespace
+     JOIN pg_roles r ON r.rolname = current_user
      WHERE n.nspname = 'public' AND c.relname = 'inventory_transactions'`,
   );
   const row = result.rows[0];
-  if (!row || row.role !== row.owner) return;
+  if (!row || !row.elevated) return;
   const message =
     `Database role ${row.role} owns inventory_transactions and can disable the append-only triggers. ` +
     "Connect the app as a non-owner role. See README.md.";

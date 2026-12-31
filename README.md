@@ -77,7 +77,14 @@ GRANT USAGE ON SCHEMA public TO saltbox_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO saltbox_app;
 REVOKE UPDATE, DELETE, TRUNCATE ON inventory_transactions FROM saltbox_app;
 GRANT SELECT, INSERT ON inventory_transactions TO saltbox_app;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON inventory_items_duplicate_archive FROM saltbox_app;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON inventory_duplicate_merge_log FROM saltbox_app;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON inventory_json_quarantine FROM saltbox_app;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON inventory_transaction_balance_quarantine FROM saltbox_app;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON schema_migrations FROM saltbox_app;
+GRANT SELECT ON inventory_items_duplicate_archive, inventory_duplicate_merge_log, inventory_json_quarantine, inventory_transaction_balance_quarantine, schema_migrations TO saltbox_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO saltbox_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO saltbox_app;
 ```
 
 Keep `DATABASE_URL_UNPOOLED` on the owner role for `npm run db:migrate`. Set `SALTBOX_REQUIRE_APP_DB_ROLE=true` to refuse startup when `current_user` owns `inventory_transactions`. Without that flag, production and `SALTBOX_REQUIRE_POSTGRES=true` log a warning.
@@ -87,6 +94,8 @@ A log row keeps `site_id` with a foreign key that refuses site deletion. The sto
 Before migrating, check the Neon branch for inventory rows that exist only in `site_databases.payload`. Reads now use the normalized tables, so a JSON-only row that is not a duplicate of a live row is not loaded. `npm run harness:audit` query 6h reports the quantity delta from folding table duplicates and site-JSON-only duplicates into the keeper. Approve that delta before migrating. A rehearsal sample moved the on-hand total from 110 to 119.
 
 Rollback restores the pre-migration `pg_dump` into an empty database. Do not run `pg_restore --clean --if-exists`.
+
+CI runs `npm audit --omit=dev --audit-level=high`. That gate fails only on high or critical production advisories. Follow-up: the 3 moderate advisories currently reported through `shadcn` (`postcss-selector-parser`, `minimatch`, and `@isaacs/nonrecursive-glob-match`) are already on master and are not fixed in this PR.
 
 Check storage with `GET /api/health`. JSON mode returns HTTP 200. A configured database returns HTTP 200 when `SELECT 1` succeeds and HTTP 503 when Postgres is unreachable.
 

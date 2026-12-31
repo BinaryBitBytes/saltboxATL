@@ -23,7 +23,7 @@ import {
   scopeSystem,
 } from "@/lib/divisions";
 import type { Division, InventorySystem } from "@/lib/inventory-schema";
-import { reconcilePersistedAllocations } from "@/lib/allocation/persist";
+import { flagOrphanAllocations, reconcilePersistedAllocations } from "@/lib/allocation/persist";
 import { ConflictError } from "@/backend/server/persist-errors";
 import { nowIso } from "@/backend/server/helperUtils";
 import { canAccessMultiSite } from "@/lib/sites/access";
@@ -48,7 +48,7 @@ export async function readFullSystem(): Promise<InventorySystem> {
   const system = usesPostgres()
     ? await readFromPostgres({ transactionLimit: null })
     : await readAssembledSystem();
-  reconcilePersistedAllocations(system, nowIso());
+  flagOrphanAllocations(system);
   return system;
 }
 
@@ -66,11 +66,7 @@ async function readJsonDivision(division: Division): Promise<InventorySystem> {
       division,
       await readAllSiteDocuments(),
     );
-    if (!reconcilePersistedAllocations(working, nowIso())) return working;
-    const anchor = working.sites?.[0]?.id;
-    if (!anchor) return working;
-    const committed = commitWorkingCopy(catalog, working, division, anchor);
-    await persistCatalog(committed.catalog, undefined, committed.sites);
+    flagOrphanAllocations(working);
     return working;
   });
 }
@@ -115,7 +111,7 @@ async function readScopedSystem(): Promise<InventorySystem> {
       siteId: viewer.siteId,
       includeUnscoped: seesUnscopedLog(viewer),
     });
-    reconcilePersistedAllocations(full, nowIso());
+    flagOrphanAllocations(full);
     const scoped = viewer.siteId
       ? scopeToSite(scopeSystem(full, viewer.division), viewer.siteId, {
           includeUnscoped: seesUnscopedLog(viewer),
@@ -142,7 +138,7 @@ export async function readMultiSiteSystem(): Promise<InventorySystem> {
       division: viewer.division,
       includeUnscoped: true,
     });
-    reconcilePersistedAllocations(full, nowIso());
+    flagOrphanAllocations(full);
     const scoped = scopeSystem(full, viewer.division);
     scoped.users = filterUsersForViewer(scoped.users, viewer.role);
     return scopedLogView(scoped, { division: viewer.division, includeUnscoped: true });
@@ -172,7 +168,7 @@ export async function readFullLogSystem(): Promise<InventorySystem> {
       includeUnscoped: seesUnscopedLog(viewer),
       transactionLimit: null,
     });
-    reconcilePersistedAllocations(full, nowIso());
+    flagOrphanAllocations(full);
     const scoped = viewer.siteId
       ? scopeToSite(scopeSystem(full, viewer.division), viewer.siteId, {
           includeUnscoped: seesUnscopedLog(viewer),
@@ -205,7 +201,7 @@ export async function readDivisionInventory(): Promise<InventorySystem> {
       division: viewer.division,
       includeUnscoped: true,
     });
-    reconcilePersistedAllocations(full, nowIso());
+    flagOrphanAllocations(full);
     const scoped = scopeSystem(full, viewer.division);
     scoped.users = filterUsersForViewer(scoped.users, viewer.role);
     return scopedLogView(scoped, { division: viewer.division, includeUnscoped: true });
@@ -287,7 +283,7 @@ export async function updateAcrossSites<T>(
   if (usesPostgres()) {
     return runWithSessionActor(() =>
       updatePostgres(async (full) => {
-        reconcilePersistedAllocations(full, nowIso());
+        flagOrphanAllocations(full);
         const scoped = scopeSystem(full, division);
         const result = await mutator(scoped);
         mergeDivision(full, scoped, division);

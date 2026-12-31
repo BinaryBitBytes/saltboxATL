@@ -17,6 +17,8 @@ ALTER TABLE shipping_orders
 ALTER TABLE inventory_json_quarantine
   ADD COLUMN IF NOT EXISTS superseded_at TIMESTAMPTZ;
 
+ALTER TABLE inventory_transactions DISABLE TRIGGER inventory_transactions_append_only;
+
 UPDATE inventory_transactions
 SET quantity_after_corrected = quantity_before + quantity_delta
 WHERE quantity_before IS NOT NULL
@@ -28,6 +30,8 @@ UPDATE inventory_transactions
 SET actor_kind_corrected = 'system'
 WHERE actor_kind IS NULL
   AND actor_kind_corrected IS NULL;
+
+ALTER TABLE inventory_transactions ENABLE TRIGGER inventory_transactions_append_only;
 
 ALTER TABLE inventory_transactions
   ALTER COLUMN actor_kind DROP NOT NULL;

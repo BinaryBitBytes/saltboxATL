@@ -126,6 +126,7 @@ export type DeleteInboundEntryOptions = {
   dockDeletesToday?: number;
   /** Full putaway history for the dock reversal, from SQL. */
   postedPutaway?: InventorySystem["transactions"];
+  mergedItemKeepers?: ReadonlyMap<string, string>;
 };
 
 const DOCK_DELETE_REFERENCE = "dock-freight-delete";
@@ -182,7 +183,14 @@ export function deleteInboundEntry(
       };
     }
     const nextId = options.nextId ?? (() => crypto.randomUUID());
-    reversedUnits = balanceDockInventory(system, existing, now, nextId, options.postedPutaway);
+    reversedUnits = balanceDockInventory(
+      system,
+      existing,
+      now,
+      nextId,
+      options.postedPutaway,
+      options.mergedItemKeepers,
+    );
     system.receivingOrders = system.receivingOrders.filter(
       (order) => order.poNumber !== existing.purchaseOrderNumber,
     );
@@ -201,6 +209,8 @@ export function deleteInboundEntry(
       referenceId: existing.id,
       createdBy: options.actorId,
       notes: existing.purchaseOrderNumber,
+      actorKind: options.actorId ? "user" : "system",
+      actorUserId: options.actorId ?? null,
     });
   }
   const documentIds = (system.purchaseDocuments ?? [])
@@ -230,6 +240,7 @@ function balanceDockInventory(
   now: string,
   nextId: () => string,
   postedPutaway?: InventorySystem["transactions"],
+  mergedItemKeepers?: ReadonlyMap<string, string>,
 ): number {
   const orders = system.receivingOrders.filter(
     (order) => order.poNumber === purchaseOrder.purchaseOrderNumber,
@@ -298,10 +309,13 @@ function balanceDockInventory(
 
   let reversed = 0;
   for (const group of groups.values()) {
+    const itemId = group.inventoryItemId
+      ? (mergedItemKeepers?.get(group.inventoryItemId) ?? group.inventoryItemId)
+      : null;
     const item = system.inventoryItems.find(
       (entry) =>
-        (group.inventoryItemId && entry.id === group.inventoryItemId) ||
-        (!group.inventoryItemId &&
+        (itemId && entry.id === itemId) ||
+        (!itemId &&
           entry.sku === group.sku &&
           (entry.batch ?? null) === group.batch &&
           entry.locationId === group.locationId),
@@ -340,6 +354,8 @@ function balanceDockInventory(
       reason: `Balanced inventory after deleting inbound PO ${purchaseOrder.purchaseOrderNumber}.`,
       referenceType: "purchase-order",
       referenceId: purchaseOrder.id,
+      actorKind: "system",
+      actorUserId: null,
     });
   }
   return reversed;

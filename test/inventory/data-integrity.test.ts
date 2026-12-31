@@ -633,6 +633,25 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
     expect(nextSum).to.equal(versionSum);
   });
 
+  it("does not confirm an adjustment from another division", async function () {
+    if (!usesPostgres()) this.skip();
+    const adjustmentId = createId();
+    const pool = createPool(unpooledDatabaseUrl()!);
+    try {
+      await pool.query(
+        `INSERT INTO inventory_transactions (
+           id, type, occurred_at, sku, quantity_delta, reference_type, reference_id, division, actor_kind
+         ) VALUES ($1, 'adjustment', now(), 'OTHER', 1, 'adjustment', $2, 'security', 'system')`,
+        [createId(), adjustmentId],
+      );
+      const { adjustmentExists } = await import("@/backend/server/pg-store");
+      expect(await adjustmentExists(adjustmentId, { division: "hyperscale" })).to.equal(false);
+      expect(await adjustmentExists(adjustmentId, { division: "security" })).to.equal(true);
+    } finally {
+      await pool.end();
+    }
+  });
+
   it("finds an adjustment older than the newest 500 log rows", async function () {
     if (!usesPostgres()) this.skip();
     const adjustmentId = createId();
@@ -653,7 +672,7 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
         );
       }
       const { adjustmentExists } = await import("@/backend/server/pg-store");
-      expect(await adjustmentExists(adjustmentId)).to.equal(true);
+      expect(await adjustmentExists(adjustmentId, { division: "hyperscale" })).to.equal(true);
       const recent = await readFromPostgres({ transactionLimit: 500 });
       expect(
         recent.transactions.some((entry) => entry.referenceId === adjustmentId),
@@ -731,7 +750,7 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
           )
         `);
         for (const migration of MIGRATIONS) {
-          if (/^02[2-9]_/.test(migration.id)) {
+          if (/^0(2[2-9]|3[0-9])_/.test(migration.id)) {
             continue;
           }
           const sql = await readFile(path.join(process.cwd(), "backend/db", migration.file), "utf8");
@@ -841,6 +860,145 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
       } finally {
         saveClient.release();
       }
+    } finally {
+      await pool.end();
+      const cleanup = createPool(adminUrl.toString());
+      try {
+        await cleanup.query(`DROP DATABASE IF EXISTS ${dbName}`);
+      } finally {
+        await cleanup.end();
+      }
+    }
+  });
+
+  it("upgrades a database that already ran the d6b4159 migrations", async function () {
+    if (!usesPostgres()) this.skip();
+    const base = unpooledDatabaseUrl();
+    if (!base) throw new Error("DATABASE_URL required");
+    const adminUrl = new URL(base);
+    adminUrl.pathname = "/postgres";
+    const dbName = `saltbox_d6_${process.pid}`;
+    const admin = createPool(adminUrl.toString());
+    try {
+      await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } finally {
+      await admin.end();
+    }
+    const upgradeUrl = new URL(base);
+    upgradeUrl.pathname = `/${dbName}`;
+    const pool = createPool(upgradeUrl.toString());
+    const itemId = createId();
+    const jsonOnlyId = createId();
+    const locationId = createId();
+    const roomId = createId();
+    const siteId = createId();
+    const txnId = createId();
+    const receivingId = createId();
+    try {
+      const { MIGRATIONS } = await import("@/backend/server/db");
+      const { execFile } = await import("node:child_process");
+      const { promisify } = await import("node:util");
+      const run = promisify(execFile);
+      const client = await pool.connect();
+      try {
+        await client.query(`
+          CREATE TABLE IF NOT EXISTS schema_migrations (
+            id TEXT PRIMARY KEY,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+          )
+        `);
+        for (const migration of MIGRATIONS) {
+          if (/^0(2[2-9]|3[0-9])_/.test(migration.id)) continue;
+          const shown = await run("git", ["show", `d6b4159:backend/db/${migration.file}`], {
+            cwd: process.cwd(),
+            maxBuffer: 10_000_000,
+          });
+          await client.query(shown.stdout);
+          await client.query("INSERT INTO schema_migrations (id) VALUES ($1)", [migration.id]);
+        }
+        await client.query(`INSERT INTO rooms (id, name, division) VALUES ($1, 'Upgrade', 'hyperscale')`, [roomId]);
+        await client.query(
+          `INSERT INTO sites (id, division, codename, state, city, name, database_name)
+           VALUES ($1, 'hyperscale', 'ALPHA', 'GA', 'Atlanta', 'Alpha', 'saltbox_hyperscale_alpha')`,
+          [siteId],
+        );
+        await client.query(
+          `INSERT INTO locations (id, code, room_id, division, site_id) VALUES ($1, 'A-01-01', $2, 'hyperscale', $3)`,
+          [locationId, roomId, siteId],
+        );
+        await client.query(
+          `INSERT INTO inventory_items (id, sku, upc, batch, location_id, quantity, description, division)
+           VALUES ($1, 'CAT6', '111', 'B1', $2, 4, 'Cable', 'hyperscale')`,
+          [itemId, locationId],
+        );
+        await client.query(
+          `INSERT INTO inventory_transactions (
+             id, type, occurred_at, sku, quantity_delta, quantity_before, quantity_after, division, location_id
+           ) VALUES ($1, 'adjustment', now(), 'CAT6', 2, 4, 9, 'hyperscale', $2)`,
+          [txnId, locationId],
+        );
+        await client.query(
+          `INSERT INTO receiving_orders (
+             id, po_number, received_at, vendor, order_number, carrier_inbound, receiver_name, status
+           ) VALUES ($1, 'PO-1', now(), 'Vendor', 'RO-1', 'Carrier', 'Receiver', 'partially-received')`,
+          [receivingId],
+        );
+        await client.query(
+          `INSERT INTO site_databases (database_name, site_id, division, payload)
+           VALUES ('saltbox_hyperscale_alpha', $1, 'hyperscale', $2::jsonb)`,
+          [
+            siteId,
+            JSON.stringify({
+              inventoryItems: [
+                {
+                  id: jsonOnlyId,
+                  sku: "CAT6",
+                  upc: "111",
+                  batch: "B1",
+                  locationId,
+                  quantity: 2,
+                  description: "Cable",
+                  division: "hyperscale",
+                },
+              ],
+            }),
+          ],
+        );
+        for (const id of ["022_data_integrity", "023_legacy_transaction_types", "024_actor_and_legacy_types"]) {
+          const file = id === "022_data_integrity" ? "022_data_integrity.sql" : `${id}.sql`;
+          const shown = await run("git", ["show", `d6b4159:backend/db/${file}`], {
+            cwd: process.cwd(),
+            maxBuffer: 10_000_000,
+          });
+          await client.query(shown.stdout);
+          await client.query("INSERT INTO schema_migrations (id) VALUES ($1)", [id]);
+        }
+      } finally {
+        client.release();
+      }
+      await ensureDatabase(pool, { migrate: true });
+      const qty = await pool.query<{ quantity_after: number; quantity_after_corrected: number }>(
+        "SELECT quantity_after, quantity_after_corrected FROM inventory_transactions WHERE id = $1",
+        [txnId],
+      );
+      expect(qty.rows[0]?.quantity_after).to.equal(9);
+      expect(qty.rows[0]?.quantity_after_corrected).to.equal(6);
+      const status = await pool.query<{ status: string; status_needs_review: boolean }>(
+        "SELECT status, status_needs_review FROM receiving_orders WHERE id = $1",
+        [receivingId],
+      );
+      expect(status.rows[0]?.status).to.equal("partially-received");
+      expect(status.rows[0]?.status_needs_review).to.equal(true);
+      const total = await pool.query<{ quantity: number }>(
+        "SELECT COALESCE(SUM(quantity), 0)::int AS quantity FROM inventory_items",
+      );
+      expect(total.rows[0]?.quantity).to.equal(4);
+      await ensureDatabase(pool, { migrate: true });
+      const again = await pool.query<{ quantity: number }>(
+        "SELECT COALESCE(SUM(quantity), 0)::int AS quantity FROM inventory_items",
+      );
+      expect(again.rows[0]?.quantity).to.equal(4);
     } finally {
       await pool.end();
       const cleanup = createPool(adminUrl.toString());

@@ -28,6 +28,23 @@ ALTER TABLE inventory_transactions
 ALTER TABLE inventory_transactions
   ALTER COLUMN actor_kind SET DEFAULT 'system';
 
+ALTER TABLE inventory_transactions
+  ADD COLUMN IF NOT EXISTS site_id_corrected UUID;
+
+UPDATE inventory_transactions AS txn
+SET site_id = loc.site_id
+FROM locations AS loc
+WHERE txn.site_id IS NULL
+  AND txn.location_id = loc.id
+  AND loc.site_id IS NOT NULL;
+
+UPDATE inventory_transactions AS txn
+SET site_id = loc.site_id
+FROM locations AS loc
+WHERE txn.site_id IS NULL
+  AND txn.destination_location_id = loc.id
+  AND loc.site_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS inventory_duplicate_merge_log (
   id UUID PRIMARY KEY,
   keeper_id UUID NOT NULL,
@@ -442,7 +459,10 @@ BEGIN
     END IF;
 
     INSERT INTO inventory_items (
-      id, sku, upc, batch, location_id, quantity, description, division
+      id, sku, upc, batch, location_id, quantity, description, division,
+      manufacturer, color, is_fiber, connection_type, strand_count, length_meters,
+      license_plate_id, container_id, license_plate_number, po_number, job_id_number,
+      cartons, cube_forced, zone_id
     ) VALUES (
       (json_row.item_json->>'id')::uuid,
       json_row.item_json->>'sku',
@@ -451,7 +471,21 @@ BEGIN
       (json_row.item_json->>'locationId')::uuid,
       COALESCE((json_row.item_json->>'quantity')::int, 0),
       COALESCE(json_row.item_json->>'description', ''),
-      COALESCE(json_row.item_json->>'division', json_row.division)
+      COALESCE(json_row.item_json->>'division', json_row.division),
+      COALESCE(json_row.item_json->>'manufacturer', ''),
+      json_row.item_json->>'color',
+      COALESCE((json_row.item_json->>'isFiber')::boolean, false),
+      json_row.item_json->>'connectionType',
+      NULLIF(json_row.item_json->>'strandCount', '')::int,
+      NULLIF(json_row.item_json->>'lengthMeters', '')::double precision,
+      NULLIF(json_row.item_json->>'licensePlateId', '')::uuid,
+      NULLIF(json_row.item_json->>'containerId', '')::uuid,
+      json_row.item_json->>'licensePlateNumber',
+      json_row.item_json->>'poNumber',
+      json_row.item_json->>'jobIdNumber',
+      CASE WHEN jsonb_typeof(json_row.item_json->'cartons') = 'array' THEN json_row.item_json->'cartons' ELSE '[]'::jsonb END,
+      COALESCE((json_row.item_json->>'cubeForced')::boolean, false),
+      NULLIF(json_row.item_json->>'zoneId', '')::uuid
     )
     ON CONFLICT (id) DO NOTHING;
 
@@ -512,7 +546,7 @@ BEGIN
   END IF;
 END $$;
 
-CREATE UNIQUE INDEX IF NOT EXISTS locations_division_code_key
+CREATE UNIQUE INDEX IF NOT EXISTS locations_division_code_ci_key
   ON locations (division, lower(trim(code)));
 
 CREATE UNIQUE INDEX IF NOT EXISTS purchase_orders_division_po_key

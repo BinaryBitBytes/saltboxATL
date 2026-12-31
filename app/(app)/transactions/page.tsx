@@ -7,7 +7,7 @@ import { TransactionsTable } from "@/frontend/client/transactions-table";
 export default async function TransactionsPage() {
   await requireUser();
   const system = await getFullLogSystem();
-  const rows = enrichTransactions(system);
+  const rows = enrichTransactions(system).slice(0, 500);
 
   return (
     <div className="grid gap-6">

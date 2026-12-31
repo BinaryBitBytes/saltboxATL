@@ -260,8 +260,8 @@ async function loadStockLog(
     params.push(scope.siteId);
     clauses.push(
       scope.includeUnscoped
-        ? `(site_id = $${params.length} OR site_id IS NULL)`
-        : `site_id = $${params.length}`,
+        ? `(COALESCE(site_id, site_id_corrected) = $${params.length} OR COALESCE(site_id, site_id_corrected) IS NULL)`
+        : `COALESCE(site_id, site_id_corrected) = $${params.length}`,
     );
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
@@ -281,29 +281,53 @@ async function loadStockLog(
   );
 }
 
-export async function adjustmentExists(ownerId: string): Promise<boolean> {
+export async function adjustmentExists(
+  ownerId: string,
+  scope: { division: string; siteId?: string | null; includeUnscoped?: boolean },
+): Promise<boolean> {
   const { getPool } = await import("@/backend/server/db");
+  const params: unknown[] = [ownerId, scope.division];
+  let siteClause = "";
+  if (scope.siteId) {
+    params.push(scope.siteId);
+    siteClause = scope.includeUnscoped
+      ? `AND (COALESCE(site_id, site_id_corrected) = $3 OR COALESCE(site_id, site_id_corrected) IS NULL)`
+      : `AND COALESCE(site_id, site_id_corrected) = $3`;
+  }
   const result = await getPool().query(
     `SELECT 1
      FROM inventory_transactions
-     WHERE reference_type = 'adjustment' AND reference_id = $1
+     WHERE reference_type = 'adjustment'
+       AND reference_id = $1
+       AND division = $2
+       ${siteClause}
      LIMIT 1`,
-    [ownerId],
+    params,
   );
-  return (result.rowCount ?? 0) > 0;
+  return result.rows.length > 0;
 }
 
-export async function countDockFreightDeletes(day: string): Promise<number> {
+export async function countDockFreightDeletes(day: string, division: string): Promise<number> {
   const { getPool } = await import("@/backend/server/db");
   const result = await getPool().query<{ count: string }>(
     `SELECT count(*)::text AS count
      FROM inventory_transactions
      WHERE reference_type = 'dock-freight-delete'
-       AND occurred_at >= $1::date
-       AND occurred_at < ($1::date + interval '1 day')`,
-    [day],
+       AND division = $2
+       AND (occurred_at AT TIME ZONE 'UTC')::date = $1::date`,
+    [day, division],
   );
   return Number(result.rows[0]?.count ?? 0);
+}
+
+export async function loadMergedItemKeepers(): Promise<Map<string, string>> {
+  const { getPool } = await import("@/backend/server/db");
+  const result = await getPool().query<{ merged_id: string; keeper_id: string }>(
+    `SELECT merged_id::text, keeper_id::text
+     FROM inventory_duplicate_merge_log
+     WHERE merged_id <> keeper_id`,
+  );
+  return new Map(result.rows.map((row) => [row.merged_id, row.keeper_id]));
 }
 
 export async function loadDockPutawayRows(

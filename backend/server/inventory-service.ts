@@ -1026,11 +1026,14 @@ export async function deleteInboundPurchaseOrderRecord(
     const { usesPostgres } = await import("@/backend/server/db");
     let dockDeletesToday: number | undefined;
     let postedPutaway: InventorySystem["transactions"] | undefined;
+    let mergedItemKeepers: Map<string, string> | undefined;
     if (usesPostgres()) {
-      const { countDockFreightDeletes, loadDockPutawayRows } = await import(
+      const { countDockFreightDeletes, loadDockPutawayRows, loadMergedItemKeepers } = await import(
         "@/backend/server/pg-store"
       );
-      dockDeletesToday = await countDockFreightDeletes(now.slice(0, 10));
+      mergedItemKeepers = await loadMergedItemKeepers();
+      const division = system.purchaseOrders.find((entry) => entry.id === parsed.data.id)?.division ?? "hyperscale";
+      dockDeletesToday = await countDockFreightDeletes(now.slice(0, 10), division);
       const order = system.purchaseOrders.find((entry) => entry.id === parsed.data.id);
       const orderIds = system.receivingOrders
         .filter((entry) => entry.poNumber === order?.purchaseOrderNumber)
@@ -1045,6 +1048,7 @@ export async function deleteInboundPurchaseOrderRecord(
       nextId: createId,
       dockDeletesToday,
       postedPutaway,
+      mergedItemKeepers,
     });
     if (!result.ok) throw new ServiceError(result.error);
     return result.documentIds;
@@ -2283,7 +2287,7 @@ export async function getTransactionRows(
   const system = await readFullLogSystem();
   const rows = enrichTransactions(system);
   const offset = Number.isFinite(page.offset) ? Math.max(0, Math.trunc(page.offset ?? 0)) : 0;
-  if (page.limit == null || !Number.isFinite(page.limit)) return rows.slice(offset);
+  if (page.limit == null || !Number.isFinite(page.limit)) return rows.slice(offset, offset + 500);
   const limit = Math.min(500, Math.max(1, Math.trunc(page.limit)));
   return rows.slice(offset, offset + limit);
 }

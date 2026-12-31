@@ -1,8 +1,11 @@
-import { mkdir, open, readFile, stat, unlink } from "node:fs/promises";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { mkdir, open, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 
-const lockState = globalThis as typeof globalThis & { __saltboxJsonLock?: boolean };
-const STALE_LOCK_MS = 30_000;
+const lockGlobal = globalThis as typeof globalThis & {
+  __saltboxJsonLockScope?: AsyncLocalStorage<true>;
+};
+const lockScope = (lockGlobal.__saltboxJsonLockScope ??= new AsyncLocalStorage<true>());
 
 function jsonDataDir(): string {
   return process.env.SALTBOX_JSON_DATA_DIR?.trim() || path.join(process.cwd(), "data");
@@ -18,23 +21,17 @@ function processAlive(pid: number): boolean {
   }
 }
 
-async function reclaimStaleLock(lockPath: string): Promise<void> {
-  try {
-    const info = await stat(lockPath);
-    const raw = await readFile(lockPath, "utf8").catch(() => "");
-    const pid = Number(raw.trim().split(/\s+/)[0]);
-    const age = Date.now() - info.mtimeMs;
-    if ((pid && !processAlive(pid)) || age > STALE_LOCK_MS) {
-      await unlink(lockPath).catch(() => undefined);
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+async function reclaimDeadLock(lockPath: string): Promise<void> {
+  const raw = await readFile(lockPath, "utf8").catch(() => "");
+  const pid = Number(raw.trim().split(/\s+/)[0]);
+  if (pid && processAlive(pid)) return;
+  if (!pid) return;
+  await unlink(lockPath).catch(() => undefined);
 }
 
-/** Cross-process lock for JSON catalog and site-file commits. Reentrant in one process. */
+/** Cross-process lock for JSON catalog and site-file commits. Reentrant in one async call chain. */
 export async function withJsonFileLock<T>(run: () => Promise<T>): Promise<T> {
-  if (lockState.__saltboxJsonLock) return run();
+  if (lockScope.getStore()) return run();
   await mkdir(jsonDataDir(), { recursive: true });
   const lockPath = path.join(jsonDataDir(), ".inventory.lock");
   const started = Date.now();
@@ -45,19 +42,20 @@ export async function withJsonFileLock<T>(run: () => Promise<T>): Promise<T> {
       await handle.writeFile(`${process.pid}\n`, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      await reclaimStaleLock(lockPath);
+      await reclaimDeadLock(lockPath);
       if (Date.now() - started > 15_000) {
         throw new Error("Timed out waiting for the inventory file lock.");
       }
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
   }
-  lockState.__saltboxJsonLock = true;
   try {
-    return await run();
+    return await lockScope.run(true, run);
   } finally {
-    lockState.__saltboxJsonLock = false;
     await handle.close();
-    await unlink(lockPath).catch(() => undefined);
+    const raw = await readFile(lockPath, "utf8").catch(() => "");
+    if (raw.trim().split(/\s+/)[0] === String(process.pid)) {
+      await unlink(lockPath).catch(() => undefined);
+    }
   }
 }

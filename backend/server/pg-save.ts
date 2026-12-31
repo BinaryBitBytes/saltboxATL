@@ -973,6 +973,22 @@ export async function saveSystemDiff(
     transactions: storedTransactions.rows.map(mapTransaction),
   };
   const documents = partitionSiteDatabases(partitionSource);
+  const flagged = await client.query<{ removed_row: { id?: string; locationId?: string } | null }>(
+    `SELECT removed_row
+     FROM inventory_duplicate_merge_log
+     WHERE notes = 'Site JSON stock line matches a live key. Live quantity was not changed. Review before combining.'`,
+  );
+  for (const document of documents) {
+    const items = [...document.inventoryItems];
+    for (const row of flagged.rows) {
+      const line = row.removed_row;
+      if (!line?.id || items.some((item) => item.id === line.id)) continue;
+      const location = parsed.locations.find((entry) => entry.id === line.locationId);
+      if (location?.siteId && location.siteId !== document.siteId) continue;
+      items.push(line as (typeof items)[number]);
+    }
+    document.inventoryItems = items;
+  }
   for (const document of documents) {
     await client.query(
       `INSERT INTO site_databases (database_name, site_id, division, payload)

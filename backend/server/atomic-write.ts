@@ -17,8 +17,13 @@ export async function replayCommitJournals(directory: string): Promise<void> {
     const journalPath = path.join(directory, name);
     const entries = JSON.parse(await readFile(journalPath, "utf8")) as JournalEntry[];
     for (const entry of entries) {
-      if (entry.backup != null) await writeFileAtomic(entry.path, entry.backup);
-      else await unlink(entry.path).catch(() => undefined);
+      const resolved = path.resolve(entry.path);
+      const root = path.resolve(directory);
+      if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+        throw new Error("Commit journal path is outside the data directory.");
+      }
+      if (entry.backup != null) await writeFileAtomic(resolved, entry.backup);
+      else await unlink(resolved).catch(() => undefined);
     }
     await unlink(journalPath).catch(() => undefined);
   }

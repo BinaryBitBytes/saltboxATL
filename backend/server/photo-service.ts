@@ -26,7 +26,17 @@ async function assertAdjustmentOwner(ownerId: string): Promise<void> {
   const { usesPostgres } = await import("@/backend/server/db");
   if (usesPostgres()) {
     const { adjustmentExists } = await import("@/backend/server/pg-store");
-    if (!(await adjustmentExists(ownerId))) {
+    const { resolveViewerSite } = await import("@/backend/server/site-context");
+    const viewer = await resolveViewerSite();
+    const includeUnscoped =
+      viewer.role === "manager" || viewer.canSwitch;
+    if (
+      !(await adjustmentExists(ownerId, {
+        division: viewer.division,
+        siteId: viewer.siteId || null,
+        includeUnscoped,
+      }))
+    ) {
       throw new ServiceError("Damage / adjustment record was not found.", 404);
     }
     return;
@@ -109,7 +119,7 @@ export async function attachPhotoRecord(
     }
     return await updateSystem((system) => {
       const owner = resolvePhotoOwner(system, ownerType, ownerId);
-      if (!owner.ok && ownerType !== "adjustment") {
+      if (!owner.ok) {
         throw new ServiceError(owner.error, 404);
       }
       if (!system.photos) system.photos = [];

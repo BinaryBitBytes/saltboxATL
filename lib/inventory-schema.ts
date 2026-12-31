@@ -223,14 +223,16 @@ export const PutawayLocationInputSchema = z.object({
 });
 export type PutawayLocationInput = z.infer<typeof PutawayLocationInputSchema>;
 
+const RECEIVING_STATUSES = [
+  "draft",
+  "in-progress",
+  "received",
+  "completed",
+  "cancelled",
+] as const;
+
 export const ReceivingOrderStatusSchema = z.union([
-  z.enum([
-    "draft",
-    "in-progress",
-    "received",
-    "completed",
-    "cancelled",
-  ]),
+  z.enum(RECEIVING_STATUSES),
   z.string().trim().min(1).max(64),
 ]);
 export type ReceivingOrderStatus = z.infer<typeof ReceivingOrderStatusSchema>;
@@ -464,6 +466,7 @@ export const ReceivingOrderSchema = z.object({
   receiverName: NonEmptyStringSchema,
   loadPalletCount: z.coerce.number().int().min(0),
   status: ReceivingOrderStatusSchema.default("draft"),
+  statusNeedsReview: z.boolean().optional(),
   /** draft + expected is an inbound load imported from an invoice, not yet checked in. */
   intake: z.enum(["dock", "expected"]).optional(),
   /** Cases the vendor did not ship. Empty when receiving closed the full order. */
@@ -570,6 +573,7 @@ export const ShippingOrderSchema = z.object({
   waitingOnItems: z.boolean().default(false),
   itemsInJeopardy: z.array(z.string()).default([]),
   status: ShippingOrderStatusSchema.default("draft"),
+  statusNeedsReview: z.boolean().optional(),
   pallets: z.array(PalletSchema).default([]),
   notes: OptionalNotesSchema,
   delivery: DeliveryRecordSchema.optional(),

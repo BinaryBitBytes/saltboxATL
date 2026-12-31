@@ -732,9 +732,16 @@ export function mapTransaction(row: {
   division?: string | null;
   cube_forced?: boolean | null;
   site_id?: string | null;
+  site_id_corrected?: string | null;
   actor_user_id?: string | null;
   actor_kind?: string | null;
+  quantity_after_corrected?: number | null;
+  actor_kind_corrected?: string | null;
+  actor_user_id_corrected?: string | null;
+  inventory_item_id_corrected?: string | null;
 }): InventoryTransaction {
+  const actorKind = row.actor_kind_corrected ?? row.actor_kind;
+  const actorUserId = row.actor_user_id_corrected ?? row.actor_user_id;
   return {
     id: row.id,
     division: storedDivision(row.division),
@@ -743,12 +750,12 @@ export function mapTransaction(row: {
     sku: row.sku,
     upc: row.upc ?? undefined,
     batch: row.batch,
-    inventoryItemId: row.inventory_item_id,
+    inventoryItemId: row.inventory_item_id_corrected ?? row.inventory_item_id,
     locationId: row.location_id,
     destinationLocationId: row.destination_location_id,
     quantityDelta: row.quantity_delta,
     quantityBefore: row.quantity_before ?? undefined,
-    quantityAfter: row.quantity_after ?? undefined,
+    quantityAfter: row.quantity_after_corrected ?? row.quantity_after ?? undefined,
     reason: row.reason ?? undefined,
     referenceType: row.reference_type ?? undefined,
     referenceId: row.reference_id ?? undefined,
@@ -756,9 +763,9 @@ export function mapTransaction(row: {
     createdBy: row.created_by ?? undefined,
     notes: row.notes ?? undefined,
     cubeForced: row.cube_forced === true,
-    siteId: row.site_id ?? null,
-    actorUserId: row.actor_user_id ?? null,
-    actorKind: row.actor_kind === "user" || row.actor_kind === "system" ? row.actor_kind : undefined,
+    siteId: row.site_id ?? row.site_id_corrected ?? null,
+    actorUserId: actorUserId ?? null,
+    actorKind: actorKind === "user" || actorKind === "system" ? actorKind : undefined,
   };
 }
 
@@ -902,6 +909,7 @@ export function mapReceivingOrder(row: {
     receiverName: row.receiver_name,
     loadPalletCount: row.load_pallet_count,
     status: receivingStatusOrDraft(row.status),
+    statusNeedsReview: !RECEIVING_STATUSES.has(row.status),
     intake,
     backorderLines: backorderLines.value ?? [],
     isPartialed: row.is_partialed,
@@ -1005,6 +1013,7 @@ export function mapShippingOrder(row: {
     waitingOnItems: row.waiting_on_items,
     itemsInJeopardy: row.items_in_jeopardy ?? [],
     status: shippingStatusOrDraft(row.status),
+    statusNeedsReview: !SHIPPING_STATUSES.has(row.status),
     pallets: pallets.value,
     notes: row.notes ?? undefined,
     delivery: parseDelivery(row.delivery),
