@@ -34,6 +34,7 @@ type ImportData = {
   errors: Array<{ row: number; message: string }>;
   sourceText: string;
   importId?: string;
+  version?: number;
 };
 
 export function InventorySpreadsheetCard({
@@ -87,6 +88,9 @@ export function InventorySpreadsheetCard({
             className="grid gap-3 border-t border-border pt-3"
           >
             <p className="text-xs text-muted-foreground"><T>Save workbooks as CSV UTF-8, or paste rows copied from Excel. Format SKU, UPC, and Location as text so leading zeros are kept.</T></p>
+            {result?.version != null ? (
+              <input type="hidden" name="version" value={String(result.version)} />
+            ) : null}
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="CSV file" htmlFor="inventory-spreadsheet">
                 <input

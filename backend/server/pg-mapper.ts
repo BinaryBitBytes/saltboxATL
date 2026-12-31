@@ -45,7 +45,7 @@ import {
   defaultStorageClass,
   type StorageClass,
 } from "@/lib/cubing/measure";
-import { asDivision } from "@/lib/divisions";
+import { asDivision, divisionForRole } from "@/lib/divisions";
 import type { Division } from "@/lib/inventory-schema";
 
 function storedDivision(value: string | null | undefined): Division {
@@ -404,15 +404,18 @@ function storedCartons(value: unknown): InventoryItem["cartons"] {
   return storedCartonsResult(value).value;
 }
 
-function storedDivisionList(
-  value: unknown,
-): Array<"hyperscale" | "security"> | undefined {
+export function storedDivisionListResult(value: unknown): {
+  value: Array<"hyperscale" | "security"> | undefined;
+  invalid: boolean;
+} {
+  if (value == null) return { value: undefined, invalid: false };
   const parsed = storedJson(value);
-  if (!Array.isArray(parsed)) return undefined;
-  return parsed.filter(
+  if (!Array.isArray(parsed)) return { value: undefined, invalid: true };
+  const kept = parsed.filter(
     (entry): entry is "hyperscale" | "security" =>
       entry === "hyperscale" || entry === "security",
   );
+  return { value: kept, invalid: kept.length !== parsed.length };
 }
 
 function storedUuidList(value: unknown): string[] | undefined {
@@ -443,12 +446,21 @@ export function mapLicensePlateLedger(row: {
   reservations: unknown;
 } | null | undefined): LicensePlateLedger | undefined {
   if (!row) return undefined;
+  const nextOrdinal = Number(row.next_ordinal);
+  const safeOrdinal =
+    Number.isInteger(nextOrdinal) && nextOrdinal >= 0 ? nextOrdinal : 0;
   const parsed = LicensePlateLedgerSchema.safeParse({
-    nextOrdinal: Number(row.next_ordinal),
+    nextOrdinal: safeOrdinal,
     activeUsers: storedJson(row.active_users) ?? [],
     reservations: storedJson(row.reservations) ?? [],
   });
-  return parsed.success ? parsed.data : undefined;
+  if (parsed.success) return parsed.data;
+  console.error("Quarantined invalid license plate ledger reservations.");
+  return {
+    nextOrdinal: safeOrdinal,
+    activeUsers: [],
+    reservations: [],
+  };
 }
 
 export function mapContainer(row: {
@@ -517,7 +529,12 @@ export function mapUser(row: {
     division: storedDivision(row.division),
     siteId: row.site_id || undefined,
     allowedSiteIds: storedUuidList(row.allowed_site_ids),
-    allowedDivisions: storedDivisionList(row.allowed_divisions),
+    allowedDivisions: (() => {
+      const divisions = storedDivisionListResult(row.allowed_divisions);
+      if (!divisions.invalid) return divisions.value;
+      console.error("Quarantined invalid allowed_divisions.", { userId: row.id });
+      return [divisionForRole(row.role)];
+    })(),
     isActive: row.is_active,
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),

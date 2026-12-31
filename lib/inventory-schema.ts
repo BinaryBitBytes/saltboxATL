@@ -235,6 +235,7 @@ export const ReceivingOrderStatusSchema = z.union([
   z.enum(RECEIVING_STATUSES),
   z.string().trim().min(1).max(64),
 ]);
+export const ReceivingOrderStatusWriteSchema = z.enum(RECEIVING_STATUSES);
 export type ReceivingOrderStatus = z.infer<typeof ReceivingOrderStatusSchema>;
 
 export function isReceivingEditable(status: ReceivingOrderStatus): boolean {
@@ -519,16 +520,19 @@ export const ReopenReceivingInputSchema = z
   .strict();
 export type ReopenReceivingInput = z.infer<typeof ReopenReceivingInputSchema>;
 
+const SHIPPING_STATUSES = [
+  "draft",
+  "picking",
+  "packed",
+  "shipped",
+  "cancelled",
+] as const;
+
 export const ShippingOrderStatusSchema = z.union([
-  z.enum([
-    "draft",
-    "picking",
-    "packed",
-    "shipped",
-    "cancelled",
-  ]),
+  z.enum(SHIPPING_STATUSES),
   z.string().trim().min(1).max(64),
 ]);
+export const ShippingOrderStatusWriteSchema = z.enum(SHIPPING_STATUSES);
 export type ShippingOrderStatus = z.infer<typeof ShippingOrderStatusSchema>;
 
 export const ShippingPickSchema = z.object({

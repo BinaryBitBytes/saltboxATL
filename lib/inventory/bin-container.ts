@@ -103,20 +103,10 @@ export function binMixError(
   return `Location ${locationCode} already holds freight that does not share a PO number or job ID with this carton. Separate items in one bin must use the same PO number or the same job ID.`;
 }
 
-export function splitIntoCartonQuantities(
-  quantity: number,
-  unitsPerCase: number | null | undefined,
-): number[] {
+export function splitIntoCartonQuantities(quantity: number): number[] {
   if (!Number.isInteger(quantity) || quantity <= 0) return [];
-  const size = unitsPerCase && unitsPerCase > 0 ? unitsPerCase : quantity;
-  const parts: number[] = [];
-  let remaining = quantity;
-  while (remaining > 0) {
-    const take = Math.min(size, remaining);
-    parts.push(take);
-    remaining -= take;
-  }
-  return parts;
+  // Carton count is a physical plate count. units_per_case is cube metadata only.
+  return [quantity];
 }
 
 export function cartonsForQuantity(
@@ -125,7 +115,7 @@ export function cartonsForQuantity(
   existingPlate: string | null | undefined,
   takePlate: () => string,
 ): StockCarton[] {
-  return splitIntoCartonQuantities(quantity, unitsPerCase).map((part, index) => ({
+  return splitIntoCartonQuantities(quantity).map((part, index) => ({
     quantity: part,
     licensePlateNumber: index === 0 && existingPlate ? existingPlate : takePlate(),
   }));
@@ -174,7 +164,7 @@ export function takeCartons(
       licensePlateNumber: carton.licensePlateNumber,
       quantity: carton.quantity - remaining,
     });
-    for (const part of splitIntoCartonQuantities(remaining, unitsPerCase)) {
+    for (const part of splitIntoCartonQuantities(remaining)) {
       moved.push({ licensePlateNumber: takePlate(), quantity: part });
     }
     remaining = 0;
@@ -249,12 +239,10 @@ export function syncCartonsToQuantity(
     item.licensePlateNumber = kept[0]?.licensePlateNumber ?? null;
     return kept;
   }
-  const extra = cartonsForQuantity(
-    item.quantity - total,
-    unitsPerCase,
-    null,
-    takePlate,
-  );
+  const extraQuantity = item.quantity - total;
+  const extra = extraQuantity > 0
+    ? [{ licensePlateNumber: takePlate(), quantity: extraQuantity }]
+    : [];
   const room = Math.max(0, 500 - current.length);
   const accepted = extra.slice(0, room);
   const overflow = extra.slice(room).reduce((sum, carton) => sum + carton.quantity, 0);

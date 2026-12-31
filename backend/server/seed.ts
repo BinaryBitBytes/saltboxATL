@@ -10,7 +10,7 @@ import { createId, nowIso } from "@/backend/server/helperUtils";
 import { DEMO_ACCOUNTS, DEMO_PASSWORD } from "@/lib/auth/demo-accounts";
 import { hashPassword, verifyPassword } from "@/lib/auth/password";
 import { divisionForRole, divisionOf } from "@/lib/divisions";
-import { reconcilePersistedAllocations } from "@/lib/allocation/persist";
+import { flagOrphanAllocations, reconcilePersistedAllocations } from "@/lib/allocation/persist";
 import { assignLocationSites } from "@/lib/sites/database";
 import { assignUserHomeSites } from "@/lib/sites/access";
 import {
@@ -817,7 +817,10 @@ function ensureSierraCampus(system: InventorySystem): boolean {
   return changed;
 }
 
-export function ensureSystemDefaults(system: InventorySystem): boolean {
+export function ensureSystemDefaults(
+  system: InventorySystem,
+  options: { reconcileAllocations?: boolean } = {},
+): boolean {
   let changed = false;
   if (!system.transactions) {
     system.transactions = [];
@@ -1006,7 +1009,11 @@ export function ensureSystemDefaults(system: InventorySystem): boolean {
   if (ensureSierraCampus(system)) changed = true;
   if (assignLocationSites(system)) changed = true;
   if (assignUserHomeSites(system)) changed = true;
-  if (reconcilePersistedAllocations(system, nowIso())) changed = true;
+  if (options.reconcileAllocations === false) {
+    flagOrphanAllocations(system);
+  } else if (reconcilePersistedAllocations(system, nowIso())) {
+    changed = true;
+  }
 
   return changed;
 }

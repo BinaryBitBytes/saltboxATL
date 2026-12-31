@@ -474,6 +474,33 @@ WITH orphaned AS (
 SELECT * FROM orphaned
 ORDER BY reference, division, record_id;
 
+-- 4e. Orphan transaction references
+-- inventory_transactions intentionally has no foreign keys on inventory_item_id,
+-- location_id, or destination_location_id, because historical rows can name deleted
+-- entities and the append-only triggers cannot null those columns. This check still
+-- flags a reference that matches no live row, including a random id.
+SELECT
+  t.id::text AS record_id,
+  t.division,
+  t.inventory_item_id::text AS inventory_item_id,
+  t.location_id::text AS location_id,
+  t.destination_location_id::text AS destination_location_id,
+  'orphan-reference'::text AS flag
+FROM inventory_transactions t
+WHERE (
+    t.inventory_item_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM inventory_items parent WHERE parent.id = t.inventory_item_id)
+  )
+  OR (
+    t.location_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM locations parent WHERE parent.id = t.location_id)
+  )
+  OR (
+    t.destination_location_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM locations parent WHERE parent.id = t.destination_location_id)
+  )
+ORDER BY t.division, t.id;
+
 -- 4b. Orphaned location and inventory item references stored in JSONB
 -- JSON definitions: lib/inventory-schema.ts:141 (case putaway location), 1331-1342
 -- (customer order lines), 1420-1429 (allocation picks), 1560-1585 (facility transfer lines).

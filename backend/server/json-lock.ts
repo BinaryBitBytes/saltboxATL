@@ -44,7 +44,8 @@ export async function withJsonFileLock<T>(run: () => Promise<T>): Promise<T> {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       await reclaimDeadLock(lockPath);
-      if (Date.now() - started > 15_000) {
+      const timeoutMs = Number(process.env.SALTBOX_JSON_LOCK_TIMEOUT_MS ?? 30_000);
+      if (Date.now() - started > (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30_000)) {
         throw new Error("Timed out waiting for the inventory file lock.");
       }
       await new Promise((resolve) => setTimeout(resolve, 25));

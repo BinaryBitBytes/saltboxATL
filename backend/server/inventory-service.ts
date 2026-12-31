@@ -2149,7 +2149,24 @@ export type InventorySpreadsheetImportResult = SpreadsheetImportPlan & {
   dryRun: boolean;
   applied: boolean;
   importId?: string;
+  version: number;
 };
+
+function inventoryVersionToken(system: { storeVersion?: number; inventoryItems: Array<{ version?: number }> }): number {
+  if (system.storeVersion != null) return system.storeVersion;
+  return system.inventoryItems.reduce((sum, item) => sum + (item.version ?? 1), 0);
+}
+
+function assertImportVersion(
+  system: { storeVersion?: number; inventoryItems: Array<{ version?: number }> },
+  expectedVersion: number | undefined,
+): number {
+  const current = inventoryVersionToken(system);
+  if (expectedVersion != null && expectedVersion !== current) {
+    throw new ConflictError("The inventory changed. Preview the spreadsheet again.");
+  }
+  return current;
+}
 
 export async function importInventorySpreadsheet(input: {
   text: string;
@@ -2158,6 +2175,7 @@ export async function importInventorySpreadsheet(input: {
   createdBy?: string;
   confirmLargeInput?: boolean;
   confirmationQuantity?: number;
+  expectedVersion?: number;
 }): Promise<InventorySpreadsheetImportResult> {
   const { assertSpreadsheetSize } = await import("@/lib/inventory/spreadsheet-source");
   assertSpreadsheetSize(Buffer.byteLength(input.text, "utf8"));
@@ -2167,7 +2185,8 @@ export async function importInventorySpreadsheet(input: {
   }
 
   const system = await readSystem();
-    const plan = planInventoryImport({
+  const version = assertImportVersion(system, input.expectedVersion);
+  const plan = planInventoryImport({
     rows,
     items: system.inventoryItems,
     locations: system.locations,
@@ -2178,7 +2197,7 @@ export async function importInventorySpreadsheet(input: {
   });
 
   if (input.dryRun) {
-    return { ...plan, dryRun: true, applied: false };
+    return { ...plan, dryRun: true, applied: false, version };
   }
 
   assertImportPlanReady(plan);
@@ -2190,6 +2209,7 @@ export async function importInventorySpreadsheet(input: {
   );
 
   return updateSystem((current) => {
+    const appliedVersion = assertImportVersion(current, input.expectedVersion);
     const now = nowIso();
     const importId = createId();
     const latestPlan = planInventoryImport({
@@ -2277,7 +2297,7 @@ export async function importInventorySpreadsheet(input: {
           : item,
       );
     }
-    return { ...latestPlan, dryRun: false, applied: true, importId };
+    return { ...latestPlan, dryRun: false, applied: true, importId, version: appliedVersion };
   });
 }
 

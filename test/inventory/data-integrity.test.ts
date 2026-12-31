@@ -17,6 +17,11 @@ import {
   syncCartonsToQuantity,
 } from "@/lib/inventory/bin-container";
 import { parseStoredPalletsResult, parseBackorderLinesResult } from "@/backend/server/pg-mapper";
+import {
+  ReceivingOrderStatusSchema,
+  ReceivingOrderStatusWriteSchema,
+  ShippingOrderStatusWriteSchema,
+} from "@/lib/inventory-schema";
 import { createSeedSystem } from "@/backend/server/seed";
 import { usesPostgres, createPool, ensureDatabase, unpooledDatabaseUrl, resetMigratedForTests, closePool } from "@/backend/server/db";
 import { loadSystem, saveSystem, updatePostgres, readFromPostgres } from "@/backend/server/pg-store";
@@ -378,6 +383,34 @@ describe("data integrity protections", () => {
     expect(plan.errors[0]?.message).to.match(/License plate/i);
   });
 
+  it("returns a lock timeout instead of a missing work site", async function () {
+    if (usesPostgres()) this.skip();
+    const directory = await mkdtemp(path.join(os.tmpdir(), "saltbox-lock-timeout-"));
+    const previousDir = process.env.SALTBOX_JSON_DATA_DIR;
+    const previousTimeout = process.env.SALTBOX_JSON_LOCK_TIMEOUT_MS;
+    process.env.SALTBOX_JSON_DATA_DIR = directory;
+    process.env.SALTBOX_JSON_LOCK_TIMEOUT_MS = "200";
+    try {
+      const { writeFile } = await import("node:fs/promises");
+      await writeFile(path.join(directory, ".inventory.lock"), `${process.pid} held\n`);
+      const { withJsonFileLock } = await import("@/backend/server/json-lock");
+      let message = "";
+      try {
+        await withJsonFileLock(async () => undefined);
+      } catch (error) {
+        message = error instanceof Error ? error.message : "";
+      }
+      expect(message).to.equal("Timed out waiting for the inventory file lock.");
+      expect(message).to.not.match(/work site/i);
+    } finally {
+      if (previousDir === undefined) delete process.env.SALTBOX_JSON_DATA_DIR;
+      else process.env.SALTBOX_JSON_DATA_DIR = previousDir;
+      if (previousTimeout === undefined) delete process.env.SALTBOX_JSON_LOCK_TIMEOUT_MS;
+      else process.env.SALTBOX_JSON_LOCK_TIMEOUT_MS = previousTimeout;
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("keeps both concurrent JSON writes or returns a conflict", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "saltbox-json-race-"));
     const previous = process.env.SALTBOX_JSON_DATA_DIR;
@@ -434,6 +467,14 @@ describe("data integrity protections", () => {
       else process.env.SALTBOX_JSON_DATA_DIR = previous;
       await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it("keeps legacy statuses readable and rejects them on new writes", () => {
+    expect(ReceivingOrderStatusSchema.parse("partially-received")).to.equal("partially-received");
+    expect(ReceivingOrderStatusWriteSchema.safeParse("partially-received").success).to.equal(false);
+    expect(ReceivingOrderStatusWriteSchema.parse("draft")).to.equal("draft");
+    expect(ShippingOrderStatusWriteSchema.safeParse("legacy-status").success).to.equal(false);
+    expect(ShippingOrderStatusWriteSchema.parse("picking")).to.equal("picking");
   });
 
   it("flags an invalid receiving status instead of crashing the mapper", () => {
@@ -573,6 +614,20 @@ describe("data integrity protections", () => {
     };
     syncCartonsToQuantity(item, 4, () => "00000012");
     expect(item.cartons).to.deep.equal([]);
+    const overage = {
+      quantity: 26,
+      licensePlateNumber: "00000021",
+      cartons: [
+        { licensePlateNumber: "00000021", quantity: 6 },
+        { licensePlateNumber: "00000022", quantity: 15 },
+      ],
+    };
+    syncCartonsToQuantity(overage, 1, () => "00000023");
+    expect(overage.cartons).to.deep.equal([
+      { licensePlateNumber: "00000021", quantity: 6 },
+      { licensePlateNumber: "00000022", quantity: 15 },
+      { licensePlateNumber: "00000023", quantity: 5 },
+    ]);
     const mismatches = findCartonMismatches([
       { sku: "CASE", quantity: 5, cartons: [{ licensePlateNumber: "00000011", quantity: 2 }] },
     ]);
@@ -633,6 +688,10 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
     const pool = createPool(url);
     try {
       await ensureDatabase(pool);
+      const version = await pool.query<{ version: string }>("SELECT version() AS version");
+      if (/pglite/i.test(version.rows[0]?.version ?? "") || process.env.SALTBOX_PGLITE === "true") {
+        this.skip();
+      }
       await pool.query(
         `INSERT INTO inventory_transactions (
            id, type, occurred_at, sku, quantity_delta, division, actor_kind
@@ -744,6 +803,36 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
     }
   });
 
+  it("does not confirm an adjustment from another site", async function () {
+    if (!usesPostgres()) this.skip();
+    const adjustmentId = createId();
+    const pool = createPool(unpooledDatabaseUrl()!);
+    try {
+      await readFromPostgres({ transactionLimit: null });
+      const sites = await pool.query<{ id: string }>(
+        "SELECT id FROM sites WHERE division = 'hyperscale' ORDER BY codename LIMIT 2",
+      );
+      if ((sites.rowCount ?? 0) < 2) this.skip();
+      const siteA = sites.rows[0]!.id;
+      const siteB = sites.rows[1]!.id;
+      await pool.query(
+        `INSERT INTO inventory_transactions (
+           id, type, occurred_at, sku, quantity_delta, reference_type, reference_id, division, site_id, actor_kind
+         ) VALUES ($1, 'adjustment', now(), 'SITE', 1, 'adjustment', $2, 'hyperscale', $3, 'system')`,
+        [createId(), adjustmentId, siteA],
+      );
+      const { adjustmentExists } = await import("@/backend/server/pg-store");
+      expect(
+        await adjustmentExists(adjustmentId, { division: "hyperscale", siteId: siteB }),
+      ).to.equal(false);
+      expect(
+        await adjustmentExists(adjustmentId, { division: "hyperscale", siteId: siteA }),
+      ).to.equal(true);
+    } finally {
+      await pool.end();
+    }
+  });
+
   it("finds an adjustment older than the newest 500 log rows", async function () {
     if (!usesPostgres()) this.skip();
     const adjustmentId = createId();
@@ -791,39 +880,116 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
 
   it("deletes receiving orders, purchase orders, and site transfers without touching the log", async function () {
     if (!usesPostgres()) this.skip();
-    const before = await readFromPostgres({ transactionLimit: null });
-    const logCount = before.transactions.length;
-    const receiving = before.receivingOrders[0];
-    const purchase = before.purchaseOrders[0];
-    const transfer = before.siteTransfers?.[0];
-    if (!receiving && !purchase && !transfer) this.skip();
-    await updatePostgres((system) => {
-      if (receiving) {
-        system.receivingOrders = system.receivingOrders.filter((row) => row.id !== receiving.id);
-      }
-      if (purchase) {
-        system.purchaseOrders = system.purchaseOrders.filter((row) => row.id !== purchase.id);
-      }
-      if (transfer) {
-        system.siteTransfers = (system.siteTransfers ?? []).filter((row) => row.id !== transfer.id);
-      }
-    });
-    const after = await readFromPostgres({ transactionLimit: null });
-    if (receiving) expect(after.receivingOrders.some((row) => row.id === receiving.id)).to.equal(false);
-    if (purchase) expect(after.purchaseOrders.some((row) => row.id === purchase.id)).to.equal(false);
-    if (transfer) expect((after.siteTransfers ?? []).some((row) => row.id === transfer.id)).to.equal(false);
-    expect(after.transactions.length).to.equal(logCount);
-    await updatePostgres((system) => {
-      if (receiving && !system.receivingOrders.some((row) => row.id === receiving.id)) {
-        system.receivingOrders.push(receiving);
-      }
-      if (purchase && !system.purchaseOrders.some((row) => row.id === purchase.id)) {
-        system.purchaseOrders.push(purchase);
-      }
-      if (transfer && !(system.siteTransfers ?? []).some((row) => row.id === transfer.id)) {
-        system.siteTransfers = [...(system.siteTransfers ?? []), transfer];
-      }
-    });
+    const receivingId = createId();
+    const purchaseId = createId();
+    const transferId = createId();
+    const pool = createPool(unpooledDatabaseUrl()!);
+    try {
+      await readFromPostgres({ transactionLimit: null });
+      const sites = await pool.query<{ id: string }>(
+        "SELECT id FROM sites WHERE division = 'hyperscale' ORDER BY codename LIMIT 2",
+      );
+      const locations = await pool.query<{ id: string }>(
+        "SELECT id FROM locations WHERE division = 'hyperscale' ORDER BY code LIMIT 2",
+      );
+      if ((sites.rowCount ?? 0) < 2 || (locations.rowCount ?? 0) < 2) this.skip();
+      await pool.query(
+        `INSERT INTO receiving_orders (
+           id, po_number, received_at, vendor, order_number, carrier_inbound, receiver_name, status
+         ) VALUES ($1, 'PO-DEL', now(), 'Vendor', 'RO-DEL', 'Carrier', 'Receiver', 'draft')`,
+        [receivingId],
+      );
+      await pool.query(
+        `INSERT INTO purchase_orders (id, purchase_order_number, generated_at, division)
+         VALUES ($1, 'PO-DEL', now(), 'hyperscale')`,
+        [purchaseId],
+      );
+      await pool.query(
+        `INSERT INTO site_transfers (
+           id, division, status, sku, quantity, source_site_id, source_location_id,
+           destination_site_id, destination_location_id, ordered_by, ordered_at
+         ) VALUES ($1, 'hyperscale', 'ordered', 'CAT6', 1, $2, $3, $4, $5, 'tester', now())`,
+        [transferId, sites.rows[0]!.id, locations.rows[0]!.id, sites.rows[1]!.id, locations.rows[1]!.id],
+      );
+      const before = await readFromPostgres({ transactionLimit: null });
+      const logCount = before.transactions.length;
+      await updatePostgres((system) => {
+        system.receivingOrders = system.receivingOrders.filter((row) => row.id !== receivingId);
+        system.purchaseOrders = system.purchaseOrders.filter((row) => row.id !== purchaseId);
+        system.siteTransfers = (system.siteTransfers ?? []).filter((row) => row.id !== transferId);
+      });
+      const after = await readFromPostgres({ transactionLimit: null });
+      expect(after.receivingOrders.some((row) => row.id === receivingId)).to.equal(false);
+      expect(after.purchaseOrders.some((row) => row.id === purchaseId)).to.equal(false);
+      expect((after.siteTransfers ?? []).some((row) => row.id === transferId)).to.equal(false);
+      expect(after.transactions.length).to.equal(logCount);
+    } finally {
+      await pool.query("DELETE FROM receiving_orders WHERE id = $1", [receivingId]);
+      await pool.query("DELETE FROM purchase_orders WHERE id = $1", [purchaseId]);
+      await pool.query("DELETE FROM site_transfers WHERE id = $1", [transferId]);
+      await pool.end();
+    }
+  });
+
+  it("does not release an orphan allocation or drop a flagged JSON line on read", async function () {
+    if (!usesPostgres()) this.skip();
+    const allocationId = createId();
+    const jsonOnlyId = createId();
+    const pool = createPool(unpooledDatabaseUrl()!);
+    try {
+      await readFromPostgres({ transactionLimit: null });
+      const location = await pool.query<{ id: string; site_id: string | null }>(
+        "SELECT id, site_id FROM locations WHERE division = 'hyperscale' AND site_id IS NOT NULL LIMIT 1",
+      );
+      const site = await pool.query<{ database_name: string; site_id: string; payload: { inventoryItems?: unknown[] } }>(
+        "SELECT database_name, site_id, payload FROM site_databases LIMIT 1",
+      );
+      if (!location.rows[0] || !site.rows[0]) this.skip();
+      const logBefore = await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM inventory_transactions");
+      await pool.query(
+        `INSERT INTO inventory_allocations (
+           id, division, kind, status, sku, quantity, location_id, inventory_item_id, created_at
+         ) VALUES ($1, 'hyperscale', 'pick', 'open', 'ORPHAN', 1, $2, $3, now())`,
+        [allocationId, location.rows[0]!.id, createId()],
+      );
+      const payload = site.rows[0]!.payload ?? {};
+      const items = Array.isArray(payload.inventoryItems) ? payload.inventoryItems : [];
+      await pool.query(
+        "UPDATE site_databases SET payload = $2::jsonb WHERE database_name = $1",
+        [
+          site.rows[0]!.database_name,
+          JSON.stringify({
+            ...payload,
+            inventoryItems: [
+              ...items,
+              {
+                id: jsonOnlyId,
+                sku: "JSON-ONLY",
+                locationId: location.rows[0]!.id,
+                quantity: 2,
+                division: "hyperscale",
+              },
+            ],
+          }),
+        ],
+      );
+      await readFromPostgres({ transactionLimit: null });
+      const allocation = await pool.query<{ status: string }>(
+        "SELECT status FROM inventory_allocations WHERE id = $1",
+        [allocationId],
+      );
+      expect(allocation.rows[0]?.status).to.equal("open");
+      const logAfter = await pool.query<{ n: number }>("SELECT count(*)::int AS n FROM inventory_transactions");
+      expect(logAfter.rows[0]?.n).to.equal(logBefore.rows[0]?.n);
+      const saved = await pool.query<{ payload: { inventoryItems?: Array<{ id: string }> } }>(
+        "SELECT payload FROM site_databases WHERE database_name = $1",
+        [site.rows[0]!.database_name],
+      );
+      expect(saved.rows[0]?.payload.inventoryItems?.some((item) => item.id === jsonOnlyId)).to.equal(true);
+    } finally {
+      await pool.query("DELETE FROM inventory_allocations WHERE id = $1", [allocationId]);
+      await pool.end();
+    }
   });
 
   it("deactivates a missing user and keeps log rows after a location delete", async function () {
@@ -1282,5 +1448,350 @@ const live = Boolean(process.env.DATABASE_URL?.trim());
         await cleanup.end();
       }
     }
+  });
+
+  it("replaces the case-sensitive location code constraint with a case-insensitive index", async function () {
+    if (!usesPostgres()) this.skip();
+    const pool = createPool(unpooledDatabaseUrl()!);
+    try {
+      await ensureDatabase(pool, { migrate: true });
+      const constraint = await pool.query(
+        "SELECT conname FROM pg_constraint WHERE conname = 'locations_division_code_key'",
+      );
+      expect(constraint.rowCount).to.equal(0);
+      const index = await pool.query<{ indexdef: string }>(
+        "SELECT indexdef FROM pg_indexes WHERE indexname = 'locations_division_code_ci_key'",
+      );
+      expect(index.rows[0]?.indexdef ?? "").to.match(/lower\((trim\(code\)|TRIM\(BOTH FROM code\))\)/i);
+      const room = await pool.query<{ id: string }>(
+        "SELECT id FROM rooms WHERE division = 'hyperscale' LIMIT 1",
+      );
+      if (!room.rows[0]) this.skip();
+      await pool.query(
+        `INSERT INTO locations (id, code, room_id, division) VALUES ($1, 'DK-07', $2, 'hyperscale')`,
+        [createId(), room.rows[0].id],
+      );
+      let rejected = false;
+      try {
+        await pool.query(
+          `INSERT INTO locations (id, code, room_id, division) VALUES ($1, 'dk-07', $2, 'hyperscale')`,
+          [createId(), room.rows[0].id],
+        );
+      } catch {
+        rejected = true;
+      }
+      expect(rejected).to.equal(true);
+      await pool.query("DELETE FROM locations WHERE lower(trim(code)) = 'dk-07'");
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it("keeps facility-transfer cartons aligned and one trailer row in Postgres", async function () {
+    if (!usesPostgres()) this.skip();
+    const loaded = await readFromPostgres({ transactionLimit: null });
+    const alpha = (loaded.sites ?? []).find((site) => site.codename === "ALPHA");
+    const beta = (loaded.sites ?? []).find((site) => site.codename === "BETA");
+    const fiber = loaded.inventoryItems.find((item) => item.sku === "FBR-LC-12-100");
+    if (!alpha || !beta || !fiber) this.skip();
+    const { loadFacilityTransfer, receiveFacilityTransfer } = await import("@/lib/transfers/facility");
+    await updatePostgres((system) => {
+      const item = system.inventoryItems.find((entry) => entry.id === fiber!.id);
+      if (!item) throw new Error("missing fiber");
+      item.cartons = [
+        { licensePlateNumber: "00000051", quantity: 6 },
+        { licensePlateNumber: "00000052", quantity: 4 },
+      ];
+      item.quantity = 10;
+      loadFacilityTransfer(system, {
+        actingSiteId: alpha!.id,
+        inventoryItemId: item.id,
+        destinationSiteId: beta!.id,
+        trailerCode: "TN000189",
+        quantity: 4,
+        loadedBy: "Riley Associate",
+        now: "2026-10-30T15:00:00.000Z",
+      });
+    });
+    const afterLoad = await readFromPostgres({ transactionLimit: null });
+    const source = afterLoad.inventoryItems.find((item) => item.id === fiber!.id);
+    const cartonSum = (source?.cartons ?? []).reduce((sum, carton) => sum + carton.quantity, 0);
+    expect(source?.quantity).to.equal(6);
+    expect(cartonSum).to.equal(6);
+    const transfer = (afterLoad.facilityTransfers ?? []).find((entry) => entry.trailerCode === "TN000189");
+    expect(transfer).to.not.equal(undefined);
+    await updatePostgres((system) => {
+      receiveFacilityTransfer(system, {
+        actingSiteId: beta!.id,
+        transferId: transfer!.id,
+        verified: true,
+        lines: [{ lineId: transfer!.lines[0]!.id, quantity: 4 }],
+        receivedBy: "Jordan Associate",
+        now: "2026-10-30T16:00:00.000Z",
+      });
+    });
+    const pool = createPool(unpooledDatabaseUrl()!);
+    try {
+      const trailers = await pool.query(
+        "SELECT id FROM trailers WHERE division = 'hyperscale' AND code = 'TN000189'",
+      );
+      expect(trailers.rowCount).to.equal(1);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it("flags a random transaction reference in the orphan audit query", async function () {
+    if (!usesPostgres()) this.skip();
+    const pool = createPool(unpooledDatabaseUrl()!);
+    const txnId = createId();
+    try {
+      await pool.query(
+        `INSERT INTO inventory_transactions (
+           id, type, occurred_at, sku, quantity_delta, inventory_item_id, division, actor_kind
+         ) VALUES ($1, 'import', now(), 'ORPHAN', 0, $2, 'hyperscale', 'system')`,
+        [txnId, createId()],
+      );
+      const sql = await import("node:fs/promises").then((fs) =>
+        fs.readFile(path.join(process.cwd(), "backend/db/harness/audit-queries.sql"), "utf8"),
+      );
+      const { splitAuditQueries } = await import("@/backend/db/harness/audit");
+      const query = splitAuditQueries(sql).find((entry) => entry.id === "4e");
+      expect(query).to.not.equal(undefined);
+      const found = await pool.query(query!.sql);
+      expect(found.rows.some((row) => row.record_id === txnId && row.flag === "orphan-reference")).to.equal(true);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it("quarantines a corrupt site payload, invalid divisions, and ledger reservations", async function () {
+    if (!usesPostgres()) this.skip();
+    const pool = createPool(unpooledDatabaseUrl()!);
+    try {
+      await readFromPostgres({ transactionLimit: null });
+      const site = await pool.query<{ database_name: string; site_id: string; payload: unknown }>(
+        "SELECT database_name, site_id, payload FROM site_databases LIMIT 1",
+      );
+      const user = await pool.query<{ id: string }>("SELECT id FROM users LIMIT 1");
+      if (!site.rows[0] || !user.rows[0]) this.skip();
+      await pool.query(
+        "UPDATE site_databases SET payload = $2::jsonb WHERE database_name = $1",
+        [site.rows[0].database_name, JSON.stringify({ broken: true })],
+      );
+      await pool.query(
+        "UPDATE users SET allowed_divisions = $2::jsonb WHERE id = $1",
+        [user.rows[0].id, JSON.stringify(["not-a-division"])],
+      );
+      const ledgerBefore = await pool.query<{ next_ordinal: number }>(
+        "SELECT next_ordinal FROM license_plate_ledger WHERE id = 1",
+      );
+      await pool.query(
+        "UPDATE license_plate_ledger SET reservations = $1::jsonb WHERE id = 1",
+        [JSON.stringify({ bad: true })],
+      );
+      await updatePostgres((system) => {
+        system.rooms.push({ id: createId(), name: "Quarantine room", division: "hyperscale" });
+      });
+      const quarantined = await pool.query<{ field_name: string }>(
+        `SELECT field_name FROM inventory_json_quarantine
+         WHERE superseded_at IS NULL
+           AND field_name IN ('payload', 'allowed_divisions', 'reservations')`,
+      );
+      expect(quarantined.rows.map((row) => row.field_name)).to.include("payload");
+      expect(quarantined.rows.map((row) => row.field_name)).to.include("allowed_divisions");
+      expect(quarantined.rows.map((row) => row.field_name)).to.include("reservations");
+      const divisions = await pool.query<{ allowed_divisions: unknown }>(
+        "SELECT allowed_divisions FROM users WHERE id = $1",
+        [user.rows[0].id],
+      );
+      expect(divisions.rows[0]?.allowed_divisions).to.deep.equal(["not-a-division"]);
+      const ledgerAfter = await pool.query<{ next_ordinal: number; reservations: unknown }>(
+        "SELECT next_ordinal, reservations FROM license_plate_ledger WHERE id = 1",
+      );
+      expect(ledgerAfter.rows[0]?.next_ordinal ?? 0).to.be.at.least(ledgerBefore.rows[0]?.next_ordinal ?? 0);
+      expect(ledgerAfter.rows[0]?.reservations).to.deep.equal({ bad: true });
+      await pool.query(
+        "UPDATE site_databases SET payload = $2::jsonb WHERE database_name = $1",
+        [site.rows[0].database_name, JSON.stringify(site.rows[0].payload)],
+      );
+      await pool.query("UPDATE users SET allowed_divisions = NULL WHERE id = $1", [user.rows[0].id]);
+      await pool.query(
+        "UPDATE license_plate_ledger SET reservations = '[]'::jsonb WHERE id = 1",
+      );
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it("does not reseed demo stock after a demo user is deleted", async function () {
+    if (!usesPostgres()) this.skip();
+    const before = await readFromPostgres({ transactionLimit: null });
+    const { DEMO_ACCOUNTS } = await import("@/lib/auth/demo-accounts");
+    const demoEmails = new Set(DEMO_ACCOUNTS.map((account) => account.email));
+    const demo = before.users.find((user) => demoEmails.has(user.email) && user.role !== "manager");
+    const itemCount = before.inventoryItems.length;
+    const itemIds = before.inventoryItems.map((item) => item.id).sort();
+    if (!demo) this.skip();
+    await updatePostgres((system) => {
+      system.users = system.users.filter((user) => user.id !== demo!.id);
+    });
+    const afterDelete = await readFromPostgres({ transactionLimit: null });
+    expect(afterDelete.users.some((user) => user.id === demo!.id && user.isActive)).to.equal(false);
+    expect(afterDelete.inventoryItems.map((item) => item.id).sort()).to.deep.equal(itemIds);
+    expect(afterDelete.inventoryItems.length).to.equal(itemCount);
+    const previous = process.env.SALTBOX_DISABLE_DEMO_USERS;
+    process.env.SALTBOX_DISABLE_DEMO_USERS = "true";
+    try {
+      const disabled = await readFromPostgres({ transactionLimit: null });
+      expect(disabled.inventoryItems.length).to.equal(itemCount);
+    } finally {
+      if (previous === undefined) delete process.env.SALTBOX_DISABLE_DEMO_USERS;
+      else process.env.SALTBOX_DISABLE_DEMO_USERS = previous;
+      const pool = createPool(unpooledDatabaseUrl()!);
+      try {
+        await pool.query("UPDATE users SET is_active = true WHERE id = $1", [demo!.id]);
+      } finally {
+        await pool.end();
+      }
+    }
+  });
+
+  it("creates the case-insensitive location index on a fresh database and an existing one", async function () {
+    if (!usesPostgres()) this.skip();
+    const base = unpooledDatabaseUrl();
+    if (!base) throw new Error("DATABASE_URL required");
+    const adminUrl = new URL(base);
+    adminUrl.pathname = "/postgres";
+    const dbName = `saltbox_dk07_${process.pid}`;
+    const admin = createPool(adminUrl.toString());
+    try {
+      await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+      await admin.query(`CREATE DATABASE ${dbName}`);
+    } finally {
+      await admin.end();
+    }
+    const upgradeUrl = new URL(base);
+    upgradeUrl.pathname = `/${dbName}`;
+    const pool = createPool(upgradeUrl.toString());
+    try {
+      const { readFile } = await import("node:fs/promises");
+      await pool.query(await readFile(path.join(process.cwd(), "backend/db/schema.sql"), "utf8"));
+      await pool.query(await readFile(path.join(process.cwd(), "backend/db/008_divisions.sql"), "utf8"));
+      const roomId = createId();
+      await pool.query(`INSERT INTO rooms (id, name, division) VALUES ($1, 'DK', 'hyperscale')`, [roomId]);
+      await pool.query(
+        `INSERT INTO locations (id, code, room_id, division) VALUES ($1, 'Case-1', $2, 'hyperscale')`,
+        [createId(), roomId],
+      );
+      await pool.query(
+        `INSERT INTO locations (id, code, room_id, division) VALUES ($1, 'case-1', $2, 'hyperscale')`,
+        [createId(), roomId],
+      );
+      await pool.query("DELETE FROM locations WHERE room_id = $1", [roomId]);
+      await ensureDatabase(pool, { migrate: true });
+      const index = await pool.query(
+        "SELECT indexname FROM pg_indexes WHERE indexname = 'locations_division_code_ci_key'",
+      );
+      expect(index.rowCount).to.equal(1);
+      await pool.query(
+        `INSERT INTO locations (id, code, room_id, division) VALUES ($1, 'Case-1', $2, 'hyperscale')`,
+        [createId(), roomId],
+      );
+      let rejected = false;
+      try {
+        await pool.query(
+          `INSERT INTO locations (id, code, room_id, division) VALUES ($1, 'case-1', $2, 'hyperscale')`,
+          [createId(), roomId],
+        );
+      } catch {
+        rejected = true;
+      }
+      expect(rejected).to.equal(true);
+    } finally {
+      await pool.end();
+      const cleanup = createPool(adminUrl.toString());
+      try {
+        await cleanup.query(`DROP DATABASE IF EXISTS ${dbName}`);
+      } finally {
+        await cleanup.end();
+      }
+    }
+  });
+
+  it("resyncs cartons when dock freight is deleted on Postgres", async function () {
+    if (!usesPostgres()) this.skip();
+    const { deleteInboundEntry } = await import("@/lib/inbound/entry");
+    const { INBOUND_DOCK_DELETE_CONFIRMATION } = await import("@/lib/inventory-schema");
+    const loaded = await readFromPostgres({ transactionLimit: null });
+    const location = loaded.locations.find((entry) => entry.division !== "security") ?? loaded.locations[0];
+    if (!location) this.skip();
+    const poId = createId();
+    const loadId = createId();
+    const itemId = createId();
+    await updatePostgres((system) => {
+      system.purchaseOrders.push({
+        id: poId,
+        purchaseOrderNumber: "PO-CS15",
+        generatedAt: "2026-10-30T15:00:00.000Z",
+        jobIdNumber: null,
+        division: "hyperscale",
+        lines: [],
+      });
+      system.receivingOrders.push({
+        id: loadId,
+        poNumber: "PO-CS15",
+        receivedAt: "2026-10-30T15:00:00.000Z",
+        vendor: "Vendor",
+        orderNumber: "RO-CS15",
+        carrierInbound: "Carrier",
+        receiverName: "Receiver",
+        loadPalletCount: 1,
+        status: "received",
+        intake: "dock",
+        backorderLines: [],
+        isPartialed: false,
+        workingPalletId: null,
+        pallets: [],
+      });
+      system.inventoryItems.push({
+        id: itemId,
+        sku: "CS15-SKU",
+        batch: null,
+        locationId: location!.id,
+        quantity: 4,
+        cartons: [{ licensePlateNumber: "00000061", quantity: 4 }],
+        division: "hyperscale",
+        manufacturer: "",
+        color: null,
+        fiber: null,
+      });
+      system.transactions.unshift({
+        id: createId(),
+        type: "putaway",
+        occurredAt: "2026-10-30T15:00:00.000Z",
+        sku: "CS15-SKU",
+        batch: null,
+        inventoryItemId: itemId,
+        locationId: location!.id,
+        destinationLocationId: null,
+        quantityDelta: 4,
+        referenceType: "receiving-order",
+        referenceId: loadId,
+        division: "hyperscale",
+      });
+      const result = deleteInboundEntry(system, poId, {
+        actorRole: "coordinator",
+        actorId: "bbbb4444-4444-4444-8444-444444444444",
+        dockConfirmText: INBOUND_DOCK_DELETE_CONFIRMATION,
+        now: "2026-10-30T16:00:00.000Z",
+      });
+      if (!result.ok) throw new Error(result.error);
+    });
+    const after = await readFromPostgres({ transactionLimit: null });
+    const item = after.inventoryItems.find((entry) => entry.id === itemId);
+    const cartonSum = (item?.cartons ?? []).reduce((sum, carton) => sum + carton.quantity, 0);
+    expect(item?.quantity ?? 0).to.equal(0);
+    expect(cartonSum).to.equal(0);
   });
 });

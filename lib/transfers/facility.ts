@@ -91,10 +91,11 @@ function upsertTrailer(
   status: "departed" | "arrived",
 ): void {
   const existing = (system.trailers ?? []).find(
-    (trailer) => trailer.siteId === siteId && trailer.code === code,
+    (trailer) => trailer.code === code && divisionOf(trailer) === division,
   );
   if (existing) {
     existing.status = status;
+    existing.siteId = siteId;
     return;
   }
   system.trailers = [
@@ -274,6 +275,7 @@ export function loadFacilityTransfer(
   source.quantity -= input.quantity;
   source.lastMovedAt = input.now;
   source.updatedAt = input.now;
+  syncCartonsToQuantity(source, undefined, () => allocateLicensePlate(system, input.loadedBy).number);
   const change: StockChange = {
     inventoryItemId: source.id,
     sku: source.sku,

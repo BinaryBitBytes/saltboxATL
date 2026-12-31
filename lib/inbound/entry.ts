@@ -190,6 +190,7 @@ export function deleteInboundEntry(
       nextId,
       options.postedPutaway,
       options.mergedItemKeepers,
+      options.actorId,
     );
     system.receivingOrders = system.receivingOrders.filter(
       (order) => order.poNumber !== existing.purchaseOrderNumber,
@@ -241,6 +242,7 @@ function balanceDockInventory(
   nextId: () => string,
   postedPutaway?: InventorySystem["transactions"],
   mergedItemKeepers?: ReadonlyMap<string, string>,
+  actorId?: string,
 ): number {
   const orders = system.receivingOrders.filter(
     (order) => order.poNumber === purchaseOrder.purchaseOrderNumber,
@@ -354,8 +356,8 @@ function balanceDockInventory(
       reason: `Balanced inventory after deleting inbound PO ${purchaseOrder.purchaseOrderNumber}.`,
       referenceType: "purchase-order",
       referenceId: purchaseOrder.id,
-      actorKind: "system",
-      actorUserId: null,
+      actorKind: actorId ? "user" : "system",
+      actorUserId: actorId ?? null,
     });
   }
   return reversed;

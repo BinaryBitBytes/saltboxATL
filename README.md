@@ -79,10 +79,11 @@ REVOKE UPDATE, DELETE, TRUNCATE ON inventory_transactions FROM saltbox_app;
 GRANT SELECT, INSERT ON inventory_transactions TO saltbox_app;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON inventory_items_duplicate_archive FROM saltbox_app;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON inventory_duplicate_merge_log FROM saltbox_app;
-REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON inventory_json_quarantine FROM saltbox_app;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON inventory_transaction_balance_quarantine FROM saltbox_app;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON schema_migrations FROM saltbox_app;
-GRANT SELECT ON inventory_items_duplicate_archive, inventory_duplicate_merge_log, inventory_json_quarantine, inventory_transaction_balance_quarantine, schema_migrations TO saltbox_app;
+REVOKE DELETE, TRUNCATE ON inventory_json_quarantine FROM saltbox_app;
+GRANT SELECT, INSERT, UPDATE ON inventory_json_quarantine TO saltbox_app;
+GRANT SELECT ON inventory_items_duplicate_archive, inventory_duplicate_merge_log, inventory_transaction_balance_quarantine, schema_migrations TO saltbox_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO saltbox_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO saltbox_app;
 ```

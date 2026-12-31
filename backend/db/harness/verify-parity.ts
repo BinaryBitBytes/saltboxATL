@@ -150,6 +150,12 @@ export function canonicalizeSystem(system: InventorySystem): InventorySystem {
   for (const item of parsed.inventoryItems) {
     item.cubeForced = item.cubeForced === true;
     item.version = item.version ?? 1;
+    item.manufacturer = item.manufacturer ?? "";
+    item.color = item.color ?? null;
+    item.cartons = item.cartons ?? [];
+  }
+  for (const location of parsed.locations) {
+    location.isActive = location.isActive !== false;
   }
   return stampDivision(redactUsers(parsed)) as InventorySystem;
 }

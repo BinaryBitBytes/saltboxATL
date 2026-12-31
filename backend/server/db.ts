@@ -31,6 +31,7 @@ export const MIGRATIONS = [
   { id: "025_preserve_originals", file: "025_preserve_originals.sql" },
   { id: "026_site_scope_and_indexes", file: "026_site_scope_and_indexes.sql" },
   { id: "027_merge_carton_mismatch_flags", file: "027_merge_carton_mismatch_flags.sql" },
+  { id: "028_location_code_ci_constraint", file: "028_location_code_ci_constraint.sql" },
 ] as const;
 
 /** Distinct from the inventory write lock so migrations and writers do not share a key. */
@@ -245,7 +246,15 @@ export async function acquireAdvisoryLock(
 ): Promise<void> {
   await applyStatementTimeout(client);
   await client.query("SELECT set_config('lock_timeout', '0', true)");
-  await client.query("SELECT pg_advisory_xact_lock($1)", [key]);
+  try {
+    await client.query("SELECT pg_advisory_xact_lock($1)", [key]);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    if (/timeout|canceling statement|lock/i.test(message)) {
+      throw new Error("Timed out waiting for the inventory lock.");
+    }
+    throw error;
+  }
   await applyLockTimeout(client);
 }
 

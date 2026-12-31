@@ -14,7 +14,10 @@ import {
   parseDocumentLinesResult,
   parseStoredPalletsResult,
   storedCartonsResult,
+  storedDivisionListResult,
 } from "@/backend/server/pg-mapper";
+import { parseSiteDatabase } from "@/lib/sites/database";
+import { ordinalForPlateValue } from "@/lib/license-plate/sequence";
 
 async function deleteMissing(
   client: PoolClient,
@@ -60,6 +63,13 @@ async function statusForSave(
 ): Promise<string> {
   const review = !allowed.has(current);
   if (review) {
+    const existing = await client.query<{ status: string }>(
+      `SELECT status FROM ${ownerTable} WHERE id = $1`,
+      [ownerId],
+    );
+    if (!existing.rows[0]) {
+      throw new Error(`New ${ownerTable} rows cannot use status ${current}.`);
+    }
     const original = await quarantinedPayload(client, ownerTable, ownerId, "status");
     if (original === undefined) {
       await client.query(
@@ -142,6 +152,108 @@ async function payloadForSave(
     [ownerTable, ownerId, fieldName],
   );
   return current;
+}
+
+const LEDGER_OWNER_ID = "00000000-0000-4000-8000-000000000001";
+
+async function quarantineOriginal(
+  client: PoolClient,
+  ownerTable: string,
+  ownerId: string,
+  fieldName: string,
+  original: unknown,
+  error: string,
+): Promise<void> {
+  await client.query(
+    `INSERT INTO inventory_json_quarantine (owner_table, owner_id, field_name, payload, error)
+     VALUES ($1, $2, $3, $4::jsonb, $5)
+     ON CONFLICT (owner_table, owner_id, field_name) DO UPDATE SET
+       payload = EXCLUDED.payload,
+       flagged_at = now()
+     WHERE inventory_json_quarantine.superseded_at IS NULL
+       AND inventory_json_quarantine.payload IS DISTINCT FROM EXCLUDED.payload`,
+    [ownerTable, ownerId, fieldName, JSON.stringify(original ?? null), error],
+  );
+}
+
+async function allowedDivisionsForSave(
+  client: PoolClient,
+  userId: string,
+  current: unknown,
+): Promise<string | null> {
+  const live = await client.query<{ allowed_divisions: unknown; role: string }>(
+    "SELECT allowed_divisions, role FROM users WHERE id = $1",
+    [userId],
+  );
+  const original = live.rows[0]?.allowed_divisions;
+  const parsed = storedDivisionListResult(original);
+  if (original !== undefined && parsed.invalid) {
+    await quarantineOriginal(
+      client,
+      "users",
+      userId,
+      "allowed_divisions",
+      original,
+      "Invalid allowed_divisions",
+    );
+    const repaired = storedDivisionListResult(current);
+    const home = live.rows[0]?.role?.startsWith("security") ? "security" : "hyperscale";
+    const safeFallback = Array.isArray(current) && current.length === 1 && current[0] === home;
+    if (repaired.invalid || current == null || safeFallback) return JSON.stringify(original);
+    return JSON.stringify(current);
+  }
+  return current == null ? null : JSON.stringify(current);
+}
+
+function reservationsValid(value: unknown): boolean {
+  return LicensePlateLedgerSchemaSafe(value);
+}
+
+function LicensePlateLedgerSchemaSafe(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  return value.every(
+    (entry) =>
+      entry &&
+      typeof entry === "object" &&
+      typeof (entry as { userId?: unknown }).userId === "string" &&
+      Array.isArray((entry as { plates?: unknown }).plates),
+  );
+}
+
+async function reservationsForSave(
+  client: PoolClient,
+  live: unknown,
+  current: unknown,
+): Promise<unknown> {
+  if (live !== undefined && !reservationsValid(live)) {
+    await quarantineOriginal(
+      client,
+      "license_plate_ledger",
+      LEDGER_OWNER_ID,
+      "reservations",
+      live,
+      "Invalid license plate reservations",
+    );
+    if (!reservationsValid(current) || (Array.isArray(current) && current.length === 0)) {
+      return live;
+    }
+  }
+  return current;
+}
+
+function licensePlateFloor(system: InventorySystem): number {
+  let highest = -1;
+  const consider = (plate: string | null | undefined) => {
+    if (!plate || !/^\d{8}$/.test(plate)) return;
+    const ordinal = ordinalForPlateValue(Number(plate));
+    if (ordinal > highest) highest = ordinal;
+  };
+  for (const item of system.inventoryItems) {
+    consider(item.licensePlateNumber);
+    for (const carton of item.cartons ?? []) consider(carton.licensePlateNumber);
+  }
+  for (const plate of system.licensePlates ?? []) consider(plate.code);
+  return highest + 1;
 }
 
 function actorForInsert(txn: InventorySystem["transactions"][number]): {
@@ -390,7 +502,7 @@ export async function saveSystemDiff(
           : divisionForRole(user.role),
         user.siteId ?? null,
         user.allowedSiteIds == null ? null : JSON.stringify(user.allowedSiteIds),
-        user.allowedDivisions == null ? null : JSON.stringify(user.allowedDivisions),
+        await allowedDivisionsForSave(client, user.id, user.allowedDivisions),
       ],
     );
   }
@@ -796,18 +908,32 @@ export async function saveSystemDiff(
     activeUsers: [],
     reservations: [],
   };
+  const liveLedger = await client.query<{ next_ordinal: number; reservations: unknown }>(
+    "SELECT next_ordinal, reservations FROM license_plate_ledger WHERE id = 1",
+  );
+  const plateFloor = licensePlateFloor(parsed);
+  const nextOrdinal = Math.max(
+    ledgerRow.nextOrdinal,
+    Number(liveLedger.rows[0]?.next_ordinal ?? 0),
+    plateFloor,
+  );
+  const reservations = await reservationsForSave(
+    client,
+    liveLedger.rows[0]?.reservations,
+    ledgerRow.reservations ?? [],
+  );
   await client.query(
     `INSERT INTO license_plate_ledger (id, next_ordinal, active_users, reservations)
      VALUES (1, $1, $2::jsonb, $3::jsonb)
      ON CONFLICT (id) DO UPDATE SET
-       next_ordinal = EXCLUDED.next_ordinal,
+       next_ordinal = GREATEST(license_plate_ledger.next_ordinal, EXCLUDED.next_ordinal),
        active_users = EXCLUDED.active_users,
        reservations = EXCLUDED.reservations
-       WHERE license_plate_ledger.next_ordinal IS DISTINCT FROM EXCLUDED.next_ordinal OR license_plate_ledger.active_users IS DISTINCT FROM EXCLUDED.active_users OR license_plate_ledger.reservations IS DISTINCT FROM EXCLUDED.reservations`,
+       WHERE license_plate_ledger.next_ordinal IS DISTINCT FROM GREATEST(license_plate_ledger.next_ordinal, EXCLUDED.next_ordinal) OR license_plate_ledger.active_users IS DISTINCT FROM EXCLUDED.active_users OR license_plate_ledger.reservations IS DISTINCT FROM EXCLUDED.reservations`,
     [
-      ledgerRow.nextOrdinal,
+      nextOrdinal,
       JSON.stringify(ledgerRow.activeUsers ?? []),
-      JSON.stringify(ledgerRow.reservations ?? []),
+      JSON.stringify(reservations),
     ],
   );
 
@@ -973,6 +1099,27 @@ export async function saveSystemDiff(
     document.inventoryItems = items;
   }
   for (const document of documents) {
+    const stored = await client.query<{ payload: unknown }>(
+      "SELECT payload FROM site_databases WHERE database_name = $1",
+      [document.databaseName],
+    );
+    const original = stored.rows[0]?.payload;
+    if (original !== undefined) {
+      try {
+        parseSiteDatabase(original);
+      } catch {
+        await client.query(
+          `INSERT INTO inventory_json_quarantine (owner_table, owner_id, field_name, payload, error)
+           VALUES ('site_databases', $1, 'payload', $2::jsonb, $3)
+           ON CONFLICT (owner_table, owner_id, field_name) DO UPDATE SET
+             payload = EXCLUDED.payload,
+             flagged_at = now()
+           WHERE inventory_json_quarantine.superseded_at IS NULL
+             AND inventory_json_quarantine.payload IS DISTINCT FROM EXCLUDED.payload`,
+          [document.siteId, JSON.stringify(original), "Invalid site database payload"],
+        );
+      }
+    }
     await client.query(
       `INSERT INTO site_databases (database_name, site_id, division, payload)
        VALUES ($1, $2, $3, $4::jsonb)

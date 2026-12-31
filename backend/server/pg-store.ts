@@ -169,6 +169,7 @@ async function loadSeededSystem(
   options: {
     transactionLimit?: number | null;
     logScope?: StockLogScope;
+    readOnly?: boolean;
   } = {},
 ): Promise<InventorySystem> {
   let system = await loadSystem(client, options);
@@ -182,8 +183,12 @@ async function loadSeededSystem(
   if (empty) {
     system = await readAssembledSystem();
   }
-  const defaultsChanged = ensureSystemDefaults(system);
-  const seededUsers = await ensureDemoUsers(system);
+  const defaultsChanged = ensureSystemDefaults(system, {
+    reconcileAllocations: options.readOnly !== true,
+  });
+  // Demo accounts are seeded only into an empty store. A later read must not
+  // recreate a deleted demo user or rewrite stock in a store that already has data.
+  const seededUsers = empty ? await ensureDemoUsers(system) : false;
   if (empty || seededUsers || defaultsChanged) {
     await client.query("SAVEPOINT seed_users");
     try {
@@ -236,6 +241,7 @@ export async function readFromPostgres(
   return withInventoryLock((client) =>
     loadSeededSystem(client, {
       transactionLimit,
+      readOnly: true,
       logScope: {
         division: scope.division,
         siteId: scope.siteId,

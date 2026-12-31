@@ -939,6 +939,7 @@ export async function importInventoryForm(
     errors: Array<{ row: number; message: string }>;
     sourceText: string;
     importId?: string;
+    version?: number;
   }> | null,
   formData: FormData,
 ): Promise<
@@ -954,6 +955,7 @@ export async function importInventoryForm(
     errors: Array<{ row: number; message: string }>;
     sourceText: string;
     importId?: string;
+    version?: number;
   }>
 > {
   let source: SpreadsheetFormText = {
@@ -964,6 +966,8 @@ export async function importInventoryForm(
     const user = await requireApiPermission("adjustInventory");
     source = await spreadsheetTextFromForm(formData);
     const confirmationRaw = String(formData.get("confirmationQuantity") ?? "").trim();
+    const versionRaw = String(formData.get("version") ?? formData.get("expectedVersion") ?? "").trim();
+    const expectedVersion = versionRaw ? Number(versionRaw) : undefined;
     const data = await importInventorySpreadsheet({
       text: source.text,
       mode: formData.get("mode") === "add" ? "add" : "set",
@@ -973,6 +977,7 @@ export async function importInventoryForm(
         formData.get("confirmLargeInput") === "on" ||
         formData.get("confirmLargeInput") === "1",
       confirmationQuantity: confirmationRaw ? Number(confirmationRaw) : undefined,
+      expectedVersion: Number.isFinite(expectedVersion) ? expectedVersion : undefined,
     });
     if (data.applied) {
       revalidateInventory();
